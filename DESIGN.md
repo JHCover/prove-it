@@ -3,7 +3,9 @@
 ## Where the rules come from
 
 Jared's Claude Code prompt log: 11,630 prompts from 2025-12-03 to 2026-11-25. These are the corrections he typed
-most often (rough keyword counts, so minimums). Version 0.1 covers the first four rows.
+most often. The counts are broad keyword matches and run high: a stricter count of the first four rows on
+2026-11-27 found 174 prompts in all, about 1.5 in every 100. The order is what matters here: these were his most
+common corrections. Version 0.1 covers the first four rows.
 
 | What he kept saying | Times | In the kit |
 |---|---|---|
