@@ -1,0 +1,500 @@
+"""prove_it.py: one script behind every hook of the prove-it kit.
+
+Claude Code runs this with the hook's JSON on stdin; it dispatches on hook_event_name. It keeps an append-only log
+of facts per session (edits, commands and how they exited, the human's prompts) and decides from those facts only:
+
+  Rule 1  No silent unverified change. A turn that changed code must end with a passing run made AFTER the last
+          edit, or with the words "not verified" and the reason. Otherwise the stop is blocked.
+  Rule 2  A run counts only if its exit status was visible (nothing piped or chained after it) and it ran
+          something (not "collected 0 items"). Looking at a page with a browser tool counts for UI work.
+  Rule 3  Failed fixes are counted. After `stepback_after` failed fixes in a row, the next code edit is refused
+          once, with an order to stop patching and find the cause. The human sees a notice.
+          A human saying "still broken" twice gets the same order added to their prompt.
+
+A run is STRONG proof when it is a known check (tests, build, lint) or runs the edited code itself; WEAK when it
+runs some program the kit cannot tie to the change (allowed, and shown to the human); nothing otherwise.
+
+Standard library only. It never raises: any error inside the hook lets Claude Code carry on (see main).
+    python prove_it.py report [session-id]     print what a session's log proves
+"""
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+DEFAULTS = {
+    "mode": "block",          # block | warn (notices only) | off
+    "max_blocks": 2,          # stop-blocks per turn before the turn is let go with a notice to the human
+    "stepback_after": 2,      # failed fixes in a row before the next edit is refused once
+    "receipts": True,         # tell the human what proved the change
+    "code_ext": [".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".java", ".kt", ".cs", ".go", ".rs", ".php", ".rb",
+                 ".swift", ".c", ".cc", ".cpp", ".h", ".hpp", ".lua", ".sql", ".sh", ".ps1", ".html", ".css", ".scss",
+                 ".vue", ".svelte", ".gd"],
+    "ui_ext": [".html", ".css", ".scss", ".jsx", ".tsx", ".vue", ".svelte"],
+    "exempt": ["docs/", ".claude/", ".github/", "node_modules/"],
+    "verify": [],             # extra regexes for commands that are this project's real checks
+}
+VERIFY = [
+    r"\bpytest\b", r"\bpython[\d.]*\s+(?:-\w+\s+)*-m\s+(?:pytest|unittest)\b", r"\bunittest\b",
+    r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|build|lint|typecheck|check|e2e)\b", r"\b(?:vitest|jest|playwright)\b",
+    r"\btsc\b", r"\beslint\b", r"\bruff\b", r"\bmypy\b", r"\bgo\s+(?:test|build|vet)\b",
+    r"\bcargo\s+(?:test|build|check|clippy)\b", r"\bdotnet\s+(?:test|build)\b",
+    r"\b(?:mvn|mvnw|gradle|gradlew)\b.*\b(?:test|build|check|verify)\b", r"\bmake\s+(?:test|check|build)\b",
+    r"\bphpunit\b", r"\brspec\b", r"\b(?:curl|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b.*\b(?:localhost|127\.0\.0\.1)\b",
+]
+# A command that executes a program (as opposed to one that only looks: git, ls, cat, grep, echo).
+RUNNERS = re.compile(r"^\s*(?:&\s*)?(?:python[\d.]*|py|node|deno|bun|ruby|php|pwsh|powershell|bash|sh|java|go\s+run|"
+                     r"dotnet\s+run|make|docker|npx|uv\s+run|poetry\s+run|\.{1,2}[\\/][\w.\\/-]+)(?=\s|$)", re.I)
+SEPARATOR = re.compile(r"&&|\|\||;|\|")
+ASKS_ONLY = re.compile(r"(?:^|\s)(?:--version|--help|-V|-h|/\?)(?:\s|$)")
+EMPTY = re.compile(r"collected 0 items|no tests ran|no tests (?:were )?found|\b0 passed\b|\bRan 0 tests\b|0 tests? (?:passed|run)",
+                   re.I)
+SOME_PASSED = re.compile(r"\b[1-9]\d* passed\b|\bRan [1-9]\d* tests?\b", re.I)
+# Only the words the kit asks for. "I did not run the linter" in passing is not an admission.
+ADMITS = re.compile(r"\b(?:not|un)[\s-]?verified\b|\bnot (?:yet )?(?:been )?tested\b|\buntested\b", re.I)
+# An honest report that it is not working. Like "not verified", it turns a block into a notice and nothing more.
+SAYS_FAILING = re.compile(r"\bstill (?:fails?|failing|broken|red)\b|"
+                          r"\b(?:does|do|did|is|are|was|were)(?:n['’]t| not) (?:pass|passing|fixed|working)\b|"
+                          r"\b(?:have|has)(?:n['’]t| not) (?:fixed|solved|been able to (?:fix|solve))\b|"
+                          r"\bnot (?:passing|fixed)\b|\bcould ?(?:n['’]t| not) (?:make|get|fix|find)\b|"
+                          r"\bunable to (?:fix|make|get)\b", re.I)
+STILL_BROKEN = re.compile(r"\bstill (?:not|broken|doesn['’]?t|isn['’]?t|does not|is not|happening|an issue|wrong|the same|"
+                          r"failing|seeing|getting)\b|\bsame (?:issue|problem|bug|error|thing)\b|"
+                          r"\b(?:didn['’]?t|did not|doesn['’]?t|does not) (?:work|fix|help|change anything)\b|"
+                          r"\bnot fixed\b|\bno change\b", re.I)
+LOOK_TOOL = re.compile(r"playwright|browser|chrome|screenshot", re.I)
+WRITES = re.compile(r">|\btee\b|Set-Content|Out-File|Add-Content|\bsed\b.*\s-i|\brm\b|\bdel\b|Remove-Item|\bmv\b|Move-Item|"
+                    r"\bcp\b|Copy-Item|write_text|open\(|\bren\b|Rename-Item|Clear-Content", re.I)
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+SHELL_TOOLS = {"Bash", "PowerShell"}
+PLAIN = ("Run the command plain: no pipe, no `|| true`, nothing chained after it. The tool reports the exit status "
+         "itself, so do not echo it.")
+
+RULES = (
+    "This project runs the prove-it kit. Three rules are enforced by hooks, from facts you cannot write yourself:\n"
+    "1. If you change code, run the tests or the changed code itself AFTER your last edit and report the result. "
+    "An edit after a run cancels that run. " + PLAIN + "\n"
+    "2. If it truly cannot be run here, say so with the words \"not verified\", and say what you could not run and why. "
+    "Never report a change as done, fixed or working without one of the two.\n"
+    "3. Failed fixes are counted. After two in a row the next edit is refused once: stop patching, gather the "
+    "information you are missing (read the whole failing output, add logging, reproduce it small), state the cause, "
+    "then fix that. Know how you will test before you start.\n"
+    "For anything a person looks at (pages, layouts, animation), look at it yourself: open it and take a screenshot."
+)
+
+
+# ------------------------------------------------------------------ the fact log
+
+def state_dir():
+    base = os.environ.get("PROVE_IT_STATE_DIR") or os.environ.get("CLAUDE_PLUGIN_DATA") or str(Path.home() / ".claude" / "prove-it")
+    d = Path(base) / "sessions"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def log_path(session):
+    return state_dir() / (re.sub(r"[^A-Za-z0-9_-]", "_", session or "unknown")[:80] + ".jsonl")
+
+
+def log(session, **event):
+    event["t"] = round(time.time(), 2)
+    with open(log_path(session), "a", encoding="utf-8") as f:   # appends are safe when hooks run side by side
+        f.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def read(session):
+    p = log_path(session)
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def config(project):
+    cfg = dict(DEFAULTS)
+    try:
+        p = Path(project) / ".prove-it.json"
+        if p.exists():
+            cfg.update({k: v for k, v in json.loads(p.read_text(encoding="utf-8")).items() if k in DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    if os.environ.get("PROVE_IT", "").lower() in ("off", "warn", "block"):
+        cfg["mode"] = os.environ["PROVE_IT"].lower()
+    return cfg
+
+
+# ------------------------------------------------------------------ reading the facts
+
+def rel(path, project):
+    p = str(path or "").replace("\\", "/")
+    root = str(project or "").replace("\\", "/").rstrip("/")
+    if root and p.lower().startswith(root.lower() + "/"):
+        p = p[len(root) + 1:]
+    return p
+
+
+def kind_of(path, cfg):
+    """(is code, is something a person looks at) for one edited path."""
+    p = path.lower()
+    if any(part in p for part in cfg["exempt"]):
+        return False, False
+    ext = os.path.splitext(p)[1]
+    return ext in cfg["code_ext"], ext in cfg["ui_ext"]
+
+
+def segments(cmd):
+    """A shell line as [(command, what joins it to the next)], with quoted text left whole."""
+    parts, buf, quote, i = [], [], None, 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if quote:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < len(cmd):
+                buf.append(cmd[i + 1])
+                i += 1
+            elif ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+            buf.append(ch)
+        else:
+            m = SEPARATOR.match(cmd, i)
+            if m:
+                parts.append(("".join(buf).strip(), m.group(0)))
+                buf, i = [], m.end()
+                continue
+            buf.append(ch)
+        i += 1
+    parts.append(("".join(buf).strip(), ""))
+    return parts
+
+
+def classify(cmd, edited, cfg):
+    """(proof, hidden, known) for one shell line. proof is "strong", "weak" or "". hidden means the exit status of
+    the proving command was thrown away by what follows it (a pipe, `;`, `||`). known means it is one of the
+    project's real checks (tests, build, lint) and not just a program that touches the edited code."""
+    known = VERIFY + list(cfg["verify"])
+    words = set()
+    for e in edited:
+        base = os.path.basename(e or "")
+        stem = os.path.splitext(base)[0]
+        words.update(w for w in (base, stem) if len(w) >= 3)
+    segs = segments(cmd)
+    level, at, is_known = "", None, False
+    for i, (text, _join) in enumerate(segs):
+        if ASKS_ONLY.search(text):   # `pytest --version` runs nothing
+            continue
+        if any(re.search(rx, text, re.I) for rx in known):
+            here, is_known = "strong", True
+        elif RUNNERS.search(text):   # running the edited file, or code that imports it, is running the thing itself
+            here = "strong" if any(re.search(r"(?<![\w.])" + re.escape(w) + r"(?!\w)", text) for w in words) else "weak"
+        else:
+            continue
+        if here == "strong" or level != "strong":
+            level, at = here, i
+    if at is None:
+        return "", False, False
+    return level, any(join in (";", "||", "|") for _text, join in segs[at:]), is_known
+
+
+def shown(cmd, limit=110):
+    """A command as a person would say it: without the leading "cd <folder> &&" and cut to a readable length."""
+    c = re.sub(r"^\s*(?:cd|Set-Location|pushd)\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s*(?:&&|;)\s*", "", str(cmd or ""), flags=re.I)
+    return c[:limit] + ("..." if len(c) > limit else "")
+
+
+def output_text(resp):
+    if isinstance(resp, str):
+        return resp
+    if isinstance(resp, dict):
+        return "\n".join(str(v) for k, v in resp.items() if k in ("stdout", "stderr", "output", "content", "text") and v)
+    return ""
+
+
+def this_turn(events):
+    for i in range(len(events) - 1, -1, -1):
+        if events[i].get("k") == "prompt":
+            return events[i + 1:]
+    return events
+
+
+def counted(e):
+    return e.get("k") == "run" and e.get("ok") and not e.get("hidden") and not e.get("empty")
+
+
+def is_proof(e):
+    return e.get("k") == "look" or (counted(e) and e.get("proof") == "strong")
+
+
+def is_weak(e):
+    return counted(e) and e.get("proof") == "weak"
+
+
+def failed_run(e):
+    return e.get("k") == "run" and e.get("proof") and e.get("ok") is False
+
+
+def failed_fixes(events):
+    """How many failing runs in a row came after a code edit that followed an earlier failing run.
+    Returns (count, index of the last failing run). A passing strong run wipes the count."""
+    start = 0
+    for i, e in enumerate(events):
+        if e.get("k") == "run" and is_proof(e):
+            start = i + 1
+    count, last_fail, edit_since_fail = 0, None, False
+    for i in range(start, len(events)):
+        e = events[i]
+        if e.get("k") == "edit" and e.get("code"):
+            edit_since_fail = last_fail is not None
+        elif failed_run(e):
+            if edit_since_fail:
+                count += 1
+            last_fail, edit_since_fail = i, False
+    return count, last_fail
+
+
+def names(paths, limit=5):
+    seen = list(dict.fromkeys(paths))
+    return ", ".join(seen[:limit]) + (f" and {len(seen) - limit} more" if len(seen) > limit else "")
+
+
+# ------------------------------------------------------------------ the checker protects itself
+
+def own_places():
+    """The checker's own files: its scripts and its fact log. A rule the builder can reach gets switched off, so
+    the assistant may read these and never write them. The project's .prove-it.json is covered by name."""
+    places = [str(state_dir().parent)]
+    if os.environ.get("CLAUDE_PLUGIN_ROOT"):
+        places.append(os.environ["CLAUDE_PLUGIN_ROOT"])
+    return [p.replace("\\", "/").rstrip("/").lower() for p in places]
+
+
+def touches_checker(inp):
+    tool, ti = inp.get("tool_name") or "", inp.get("tool_input") or {}
+    if tool in EDIT_TOOLS:
+        raw = str(ti.get("file_path") or ti.get("notebook_path") or "")
+        full = raw if os.path.isabs(raw) else os.path.join(str(inp.get("cwd") or "."), raw)
+        p = os.path.normpath(full).replace("\\", "/").lower()
+        return p.endswith("/.prove-it.json") or any(p == o or p.startswith(o + "/") for o in own_places())
+    if tool in SHELL_TOOLS:
+        cmd = str(ti.get("command") or "").replace("\\", "/").lower()
+        return bool(WRITES.search(cmd)) and (".prove-it.json" in cmd or any(o in cmd for o in own_places()))
+    return False
+
+
+# ------------------------------------------------------------------ the hooks
+
+def on_session_start(inp, cfg):
+    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": RULES}}
+
+
+def on_prompt(inp, cfg):
+    session = inp.get("session_id")
+    still = bool(STILL_BROKEN.search(inp.get("prompt") or ""))
+    log(session, k="prompt", still=still)
+    recent = [e for e in read(session) if e.get("k") == "prompt"][-6:]
+    n = sum(1 for e in recent if e.get("still"))
+    if still and n >= 2:
+        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": (
+            f"prove-it: the human has now reported this as still broken {n} times. Whatever was run did not show what "
+            "they see. Do not patch again. First reproduce it the way they hit it (run the app as they do, take a "
+            "screenshot, read the real log), then say what the cause is, then fix that cause.")}}
+    return None
+
+
+def on_pre_tool(inp, cfg):
+    if touches_checker(inp):
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                       "permissionDecisionReason": "prove-it: that is the checker's own settings, scripts "
+                                       "or log. Only the human changes those. If a rule is wrong for this project, tell "
+                                       "the human which one and why."},
+                "systemMessage": "prove-it: the assistant tried to change the checker's own files and was refused."}
+    if (inp.get("tool_name") or "") not in EDIT_TOOLS:
+        return None
+    path = rel((inp.get("tool_input") or {}).get("file_path") or (inp.get("tool_input") or {}).get("notebook_path"),
+               inp.get("cwd"))
+    if not kind_of(path, cfg)[0]:
+        return None
+    session = inp.get("session_id")
+    events = read(session)
+    count, last_fail = failed_fixes(events)
+    if count < cfg["stepback_after"] or last_fail is None:
+        return None
+    if any(e.get("k") == "stepback" for e in events[last_fail:]):   # already ordered since this failure
+        return None
+    log(session, k="stepback", fixes=count)
+    fail = events[last_fail]
+    order = (f"prove-it: {count} fixes in a row have failed (`{shown(fail.get('cmd'))}` still exits "
+             f"{fail.get('exit')}). Stop patching. Before any more edits: (1) read the whole failing output, not the "
+             "last lines; (2) get the information you are missing: add logging, reproduce it in the smallest case, "
+             "check what actually runs; (3) tell the human in two sentences what the cause is and how you know. "
+             "Consider undoing the failed attempts first. Then make one change that fixes that cause."
+             + (" This has gone on long enough that you should ask the human how to proceed."
+                if count >= cfg["stepback_after"] + 2 else ""))
+    if cfg["mode"] != "block":
+        return {"systemMessage": f"prove-it: {count} failed fixes in a row. A step back is due."}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": order},
+            "systemMessage": f"prove-it: {count} failed fixes in a row. The next edit was refused once so the "
+                             "assistant steps back and finds the cause."}
+
+
+def record_run(inp, cfg, ok):
+    session, tool_input = inp.get("session_id"), inp.get("tool_input") or {}
+    cmd = str(tool_input.get("command") or "")
+    edited = [e.get("path", "") for e in read(session) if e.get("k") == "edit" and e.get("code")]
+    proof, hidden, known = classify(cmd, edited, cfg)
+    exit_code = 0
+    if not ok:
+        m = re.search(r"Exit code (\d+)", str(inp.get("error") or ""))
+        exit_code = int(m.group(1)) if m else None
+    text = output_text(inp.get("tool_response")) if ok else str(inp.get("error") or "")
+    empty = bool(EMPTY.search(text)) and not SOME_PASSED.search(text)
+    if tool_input.get("run_in_background"):
+        proof = ""           # its result is not known when the tool returns
+    log(session, k="run", cmd=cmd[:400], ok=ok, exit=exit_code, proof=proof, hidden=hidden, empty=empty,
+        known=bool(known and proof))
+
+
+def on_post_tool(inp, cfg):
+    tool = inp.get("tool_name") or ""
+    if tool in SHELL_TOOLS:
+        record_run(inp, cfg, ok=True)
+    elif tool in EDIT_TOOLS:
+        ti = inp.get("tool_input") or {}
+        path = rel(ti.get("file_path") or ti.get("notebook_path"), inp.get("cwd"))
+        code, ui = kind_of(path, cfg)
+        log(inp.get("session_id"), k="edit", path=path, code=code, ui=ui)
+    elif LOOK_TOOL.search(tool):
+        log(inp.get("session_id"), k="look", tool=tool)
+    return None
+
+
+def on_post_fail(inp, cfg):
+    if (inp.get("tool_name") or "") in SHELL_TOOLS and not inp.get("is_interrupt"):
+        record_run(inp, cfg, ok=False)
+    return None
+
+
+def on_stop(inp, cfg):
+    session = inp.get("session_id")
+    turn = this_turn(read(session))
+    edits = [i for i, e in enumerate(turn) if e.get("k") == "edit" and e.get("code")]
+    if not edits:
+        return None
+    after = turn[edits[-1] + 1:]
+    files = names([turn[i]["path"] for i in edits])
+    proofs = [e for e in after if is_proof(e)]
+    ui_unseen = any(turn[i].get("ui") for i in edits) and not any(e.get("k") == "look" for e in after)
+    said = inp.get("last_assistant_message") or ""
+    # The project's own check is the judge. If its latest run since the last edit failed, a passing one-off
+    # (`python -c "print(f(x))"`) made afterwards proves nothing about it.
+    checks = [e for e in after if e.get("k") == "run" and e.get("known") and (e.get("ok") is False or counted(e))]
+    red = checks[-1] if checks and checks[-1].get("ok") is False else None
+    if red and (SAYS_FAILING.search(said) or ADMITS.search(said)):
+        return {"systemMessage": f"prove-it: NOT PASSING. `{shown(red['cmd'])}` failed (exit {red.get('exit')}) after the "
+                                 f"last edit, and the assistant says so. Changed: {files}."}
+    if proofs and not red:
+        if not cfg["receipts"]:
+            return None
+        p = proofs[-1]
+        how = f"`{shown(p['cmd'])}` (exit 0)" if p.get("k") == "run" else f"a look with {p.get('tool')}"
+        return {"systemMessage": f"prove-it: verified after the last edit by {how}. Changed: {files}."
+                                 + (" Nobody looked at the page itself." if ui_unseen else "")}
+    if not red and ADMITS.search(said):
+        return {"systemMessage": f"prove-it: NOT VERIFIED. The assistant changed {files} and says it is not verified."}
+    weak = [e for e in after if is_weak(e)]
+    if weak and not red:
+        return {"systemMessage": f"prove-it: after the last edit the assistant ran `{shown(weak[-1]['cmd'])}` (exit 0). "
+                                 f"The kit cannot tell whether that exercises the change to {files}. If it is this "
+                                 "project's real check, add it to .prove-it.json."}
+    blocks = sum(1 for e in turn if e.get("k") == "block")
+    if cfg["mode"] != "block" or blocks >= cfg["max_blocks"]:
+        if red:
+            return {"systemMessage": f"prove-it: FAILING CHECK NOT REPORTED. `{shown(red['cmd'])}` failed (exit "
+                                     f"{red.get('exit')}) after the last edit to {files}, and the assistant ended its "
+                                     "turn without saying so" + (f", after {blocks} reminders." if blocks else ".")}
+        return {"systemMessage": f"prove-it: UNVERIFIED CHANGES. The assistant changed {files} and ended its turn "
+                                 "without running it after the last edit"
+                                 + (f", after {blocks} reminders." if blocks else ".")}
+    why = []
+    runs = [e for e in after if e.get("k") == "run" and e.get("proof")]
+    failing = [e for e in runs if e.get("ok") is False]
+    if failing:
+        why.append(f"Your last run `{shown(failing[-1]['cmd'])}` failed (exit {failing[-1].get('exit')}): make it pass, "
+                   "or report it as failing.")
+    if any(e.get("hidden") for e in runs if e.get("ok")):
+        why.append("A run you made does not count: what you chained after it hid its exit status.")
+    if any(e.get("empty") for e in runs if e.get("ok")):
+        why.append("A run you made does not count: it ran no tests.")
+    log(session, k="block", n=blocks + 1)
+    if red:
+        reason = (f"prove-it: `{shown(red['cmd'])}` failed (exit {red.get('exit')}) on its last run since your last edit, "
+                  f"so the change to {files} is not shown to work; another command passing does not change that. "
+                  "Either make that check pass, or say plainly in your reply that it still fails and what you found.")
+    else:
+        reason = (f"prove-it: you changed code this turn ({files}) and nothing has run it since your last edit. "
+                  f"{' '.join(why)} Before you finish, run the tests or run the changed code itself, and report what "
+                  f"happened. {PLAIN} If it cannot be run here, reply with the words \"not verified\" and say what you "
+                  "could not run and why.")
+    reason += " This is the last reminder; the human will be told either way." if blocks + 1 >= cfg["max_blocks"] else ""
+    return {"decision": "block", "reason": reason}
+
+
+HANDLERS = {"SessionStart": on_session_start, "UserPromptSubmit": on_prompt, "PreToolUse": on_pre_tool,
+            "PostToolUse": on_post_tool, "PostToolUseFailure": on_post_fail, "Stop": on_stop}
+
+
+# ------------------------------------------------------------------ the report
+
+def report(session=None):
+    d = state_dir()
+    if not session:
+        logs = sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
+        if not logs:
+            print("prove-it: no sessions recorded yet")
+            return
+        session = logs[-1].stem
+    ev = read(session)
+    runs = [e for e in ev if e.get("k") == "run" and e.get("proof")]
+    print(f"prove-it report for session {session}")
+    print(f"  turns: {sum(1 for e in ev if e.get('k') == 'prompt')}   code edits: "
+          f"{sum(1 for e in ev if e.get('k') == 'edit' and e.get('code'))}   runs: {len(runs)} "
+          f"({sum(1 for e in runs if is_proof(e))} passed as proof, {sum(1 for e in runs if is_weak(e))} passed unrecognised, "
+          f"{sum(1 for e in runs if e.get('ok') is False)} failed, "
+          f"{sum(1 for e in runs if e.get('ok') and (e.get('hidden') or e.get('empty')))} did not count)")
+    print(f"  stops blocked for missing proof: {sum(1 for e in ev if e.get('k') == 'block')}   "
+          f"step-backs ordered: {sum(1 for e in ev if e.get('k') == 'stepback')}   "
+          f"'still broken' from the human: {sum(1 for e in ev if e.get('k') == 'prompt' and e.get('still'))}")
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "report":
+        report(sys.argv[2] if len(sys.argv) > 2 else None)
+        return
+    try:
+        inp = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
+        cfg = config(os.environ.get("CLAUDE_PROJECT_DIR") or inp.get("cwd") or ".")
+        handler = HANDLERS.get(inp.get("hook_event_name"))
+        if not handler or cfg["mode"] == "off":
+            return
+        result = handler(inp, cfg)
+        if result:
+            sys.stdout.write(json.dumps(result))
+    except Exception as e:   # a broken checker must never stop the work: note it and let the session carry on
+        try:
+            with open(state_dir().parent / "errors.log", "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {type(e).__name__}: {e}\n")
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    main()

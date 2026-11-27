@@ -1,0 +1,16 @@
+{
+  "name": "prove-it",
+  "displayName": "Prove It",
+  "version": "0.2.0",
+  "description": "No silent unverified changes: the assistant proves its work ran, or says plainly that it did not. Failed fixes are counted and a step back is forced.",
+  "author": {
+    "name": "Coding Covered"
+  },
+  "keywords": [
+    "verification",
+    "hooks",
+    "quality"
+  ],
+  "homepage": "https://github.com/JHCover/prove-it",
+  "repository": "https://github.com/JHCover/prove-it"
+}

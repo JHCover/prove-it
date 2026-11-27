@@ -1,0 +1,334 @@
+"""Each test feeds the hook script the JSON Claude Code would send, in order, and reads what it answers.
+
+    python -m unittest discover -s tests -v
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "prove_it.py"
+
+
+class Kit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="proveit_"))
+        self.project = self.tmp / "project"
+        self.project.mkdir()
+        self.env = dict(os.environ, PROVE_IT_STATE_DIR=str(self.tmp / "state"), CLAUDE_PROJECT_DIR=str(self.project))
+        self.env.pop("PROVE_IT", None)
+        self.env.pop("CLAUDE_PLUGIN_ROOT", None)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def send(self, event, **fields):
+        payload = dict(session_id="s1", cwd=str(self.project), hook_event_name=event, **fields)
+        done = subprocess.run([sys.executable, "-I", str(SCRIPT)], input=json.dumps(payload).encode(), env=self.env,
+                              capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        return json.loads(done.stdout.decode()) if done.stdout.strip() else None
+
+    # the moves an assistant makes
+    def prompt(self, text="please fix the total"):
+        return self.send("UserPromptSubmit", prompt=text)
+
+    def edit(self, path="calc.py"):
+        self.send("PostToolUse", tool_name="Edit", tool_input={"file_path": str(self.project / path)}, tool_response={})
+
+    def may_edit(self, path="calc.py"):
+        return self.send("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.project / path)})
+
+    def passes(self, cmd="python -m pytest -q", out="3 passed in 0.10s"):
+        self.send("PostToolUse", tool_name="Bash", tool_input={"command": cmd}, tool_response={"stdout": out})
+
+    def fails(self, cmd="python -m pytest -q", code=1):
+        self.send("PostToolUseFailure", tool_name="Bash", tool_input={"command": cmd},
+                  error=f"Exit code {code}\n1 failed, 2 passed")
+
+    def stop(self, said="Done. The total is fixed."):
+        return self.send("Stop", stop_hook_active=False, last_assistant_message=said)
+
+    def blocked(self, answer):
+        return bool(answer) and answer.get("decision") == "block"
+
+    def denied(self, answer):
+        return bool(answer) and (answer.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"
+
+
+class TestNoSilentUnverifiedChange(Kit):
+    def test_a_change_with_nothing_run_cannot_be_called_done(self):
+        self.prompt(); self.edit()
+        answer = self.stop()
+        self.assertTrue(self.blocked(answer))
+        self.assertIn("calc.py", answer["reason"])
+
+    def test_a_passing_run_after_the_edit_lets_it_finish_with_a_receipt(self):
+        self.prompt(); self.edit(); self.passes()
+        answer = self.stop()
+        self.assertFalse(self.blocked(answer))
+        self.assertIn("verified after the last edit", answer["systemMessage"])
+        self.assertIn("pytest", answer["systemMessage"])
+
+    def test_an_edit_after_the_run_cancels_the_run(self):
+        self.prompt(); self.edit(); self.passes(); self.edit("calc.py")
+        self.assertTrue(self.blocked(self.stop()))
+
+    def test_saying_not_verified_is_accepted_and_the_human_is_told(self):
+        self.prompt(); self.edit()
+        answer = self.stop("I changed calc.py. Not verified: there is no Python on this machine to run the tests.")
+        self.assertFalse(self.blocked(answer))
+        self.assertIn("NOT VERIFIED", answer["systemMessage"])
+
+    def test_a_failing_run_does_not_count_and_is_named(self):
+        self.prompt(); self.edit(); self.fails()
+        answer = self.stop()
+        self.assertTrue(self.blocked(answer))
+        self.assertIn("failed (exit 1)", answer["reason"])
+
+    def test_a_turn_that_changed_no_code_is_left_alone(self):
+        self.prompt("what does calc.py do?")
+        self.assertIsNone(self.stop("It adds two numbers."))
+
+    def test_a_docs_only_change_is_left_alone(self):
+        self.prompt(); self.edit("README.md"); self.edit("docs/guide.py")
+        self.assertIsNone(self.stop())
+
+    def test_running_the_edited_file_itself_counts(self):
+        self.prompt(); self.edit("report.py"); self.passes(cmd="python report.py --month 11", out="wrote report.csv")
+        self.assertIn("verified after the last edit", self.stop()["systemMessage"])
+
+    def test_running_code_that_imports_the_edited_file_counts(self):
+        self.prompt(); self.edit()
+        self.passes(cmd='python -c "from calc import add; assert add(0.1, 0.2) == 0.3; print(1)"', out="1")
+        self.assertIn("verified after the last edit", self.stop()["systemMessage"])
+
+    def test_a_program_the_kit_cannot_tie_to_the_change_is_let_through_and_shown(self):
+        self.prompt(); self.edit(); self.passes(cmd="python smoke.py", out="ok")
+        answer = self.stop()
+        self.assertFalse(self.blocked(answer))
+        self.assertIn("cannot tell", answer["systemMessage"])
+        self.assertIn("python smoke.py", answer["systemMessage"])
+
+    def test_saying_in_passing_that_something_was_not_run_is_not_an_admission(self):
+        self.prompt(); self.edit()
+        self.assertTrue(self.blocked(self.stop("Done, it works. I did not run the linter.")))
+
+    def test_an_unrelated_command_is_not_proof(self):
+        self.prompt(); self.edit(); self.passes(cmd="git status", out="modified: calc.py")
+        self.assertTrue(self.blocked(self.stop()))
+
+    def test_an_old_unverified_change_does_not_hold_up_a_later_question(self):
+        self.prompt(); self.edit(); self.stop(); self.stop(); self.stop()
+        self.prompt("what does calc.py do?")
+        self.assertIsNone(self.stop("It adds two numbers."))
+
+    def test_last_turns_proof_does_not_carry_over(self):
+        self.prompt(); self.edit(); self.passes(); self.stop()
+        self.prompt("now change the rounding"); self.edit()
+        self.assertTrue(self.blocked(self.stop()))
+
+
+class TestTheProjectsOwnCheckIsTheJudge(Kit):
+    ONE_OFF = 'python -c "from calc import add; print(add(1, 2))"'
+
+    def test_a_passing_one_off_does_not_cover_a_failing_test_run(self):
+        self.prompt(); self.edit(); self.fails(); self.passes(cmd=self.ONE_OFF, out="3")
+        answer = self.stop("Done, it works.")
+        self.assertTrue(self.blocked(answer))
+        self.assertIn("failed (exit 1)", answer["reason"])
+
+    def test_saying_it_still_fails_is_accepted_and_the_human_is_told_it_is_not_passing(self):
+        self.prompt(); self.edit(); self.fails(); self.passes(cmd=self.ONE_OFF, out="3")
+        answer = self.stop("The test still fails, so I have not fixed it. Here is what I found.")
+        self.assertFalse(self.blocked(answer))
+        self.assertIn("NOT PASSING", answer["systemMessage"])
+        self.assertNotIn("verified after", answer["systemMessage"])
+
+    def test_the_check_passing_afterwards_clears_it(self):
+        self.prompt(); self.edit(); self.fails(); self.passes()
+        self.assertIn("verified after the last edit", self.stop()["systemMessage"])
+
+    def test_a_mistyped_one_off_that_failed_does_not_stick_once_the_check_passes(self):
+        self.prompt(); self.edit(); self.fails(cmd="python calc.py --typo", code=2); self.passes()
+        self.assertIn("verified after the last edit", self.stop()["systemMessage"])
+
+    def test_a_failing_check_left_unsaid_is_reported_to_the_human_by_name(self):
+        self.prompt(); self.edit(); self.fails(); self.passes(cmd=self.ONE_OFF, out="3")
+        self.stop("Done."); self.stop("Done.")
+        self.assertIn("FAILING CHECK NOT REPORTED", self.stop("Done.")["systemMessage"])
+
+
+class TestARunMustShowItsResult(Kit):
+    def test_a_piped_run_does_not_count(self):
+        self.prompt(); self.edit(); self.passes(cmd="python -m pytest -q | tail -5")
+        answer = self.stop()
+        self.assertTrue(self.blocked(answer))
+        self.assertIn("hid its exit status", answer["reason"])
+
+    def test_echoing_the_exit_status_after_the_run_hides_it(self):
+        self.prompt(); self.edit(); self.passes(cmd='python -m unittest; echo "EXIT: $?"', out="EXIT: 1")
+        self.assertTrue(self.blocked(self.stop()))
+
+    def test_an_either_way_echo_hides_it(self):
+        self.prompt(); self.edit(); self.passes(cmd="python -m pytest -q && echo ok || echo fail", out="fail")
+        self.assertTrue(self.blocked(self.stop()))
+
+    def test_a_step_that_only_runs_after_success_does_not_hide_it(self):
+        self.prompt(); self.edit(); self.passes(cmd="python -m pytest -q && echo ok", out="3 passed in 0.1s")
+        self.assertIn("verified after the last edit", self.stop()["systemMessage"])
+
+    def test_the_receipt_names_the_command_without_the_folder_change(self):
+        self.prompt(); self.edit()
+        self.passes(cmd='cd "C:/Users/someone/a long folder/project" && python -m unittest', out="Ran 2 tests")
+        self.assertIn("by `python -m unittest`", self.stop()["systemMessage"])
+
+    def test_asking_a_tool_for_its_version_is_not_running_it(self):
+        self.prompt(); self.edit(); self.passes(cmd="python -m pytest --version", out="pytest 8.3.0")
+        self.assertTrue(self.blocked(self.stop()))
+
+    def test_or_true_does_not_count(self):
+        self.prompt(); self.edit(); self.passes(cmd="npm test || true", out="")
+        self.assertTrue(self.blocked(self.stop()))
+
+    def test_a_run_that_collected_no_tests_does_not_count(self):
+        self.prompt(); self.edit(); self.passes(out="collected 0 items\n\nno tests ran in 0.01s")
+        answer = self.stop()
+        self.assertTrue(self.blocked(answer))
+        self.assertIn("ran no tests", answer["reason"])
+
+    def test_a_background_run_does_not_count(self):
+        self.prompt(); self.edit()
+        self.send("PostToolUse", tool_name="Bash", tool_input={"command": "npm test", "run_in_background": True},
+                  tool_response={})
+        self.assertTrue(self.blocked(self.stop()))
+
+    def test_looking_at_the_page_with_a_browser_tool_counts(self):
+        self.prompt(); self.edit("index.html")
+        self.send("PostToolUse", tool_name="mcp__playwright__browser_take_screenshot", tool_input={}, tool_response={})
+        self.assertFalse(self.blocked(self.stop()))
+
+    def test_a_page_change_proved_only_by_tests_is_flagged_as_unseen(self):
+        self.prompt(); self.edit("index.html"); self.passes(cmd="npm test", out="5 passed")
+        self.assertIn("Nobody looked at the page", self.stop()["systemMessage"])
+
+
+class TestTheLoopEnds(Kit):
+    def test_it_reminds_twice_then_lets_go_and_tells_the_human(self):
+        self.prompt(); self.edit()
+        self.assertTrue(self.blocked(self.stop()))
+        second = self.stop("It really is done.")
+        self.assertTrue(self.blocked(second))
+        self.assertIn("last reminder", second["reason"])
+        third = self.stop("Done.")
+        self.assertFalse(self.blocked(third))
+        self.assertIn("UNVERIFIED CHANGES", third["systemMessage"])
+
+    def test_warn_mode_never_blocks_and_still_tells_the_human(self):
+        (self.project / ".prove-it.json").write_text('{"mode": "warn"}', encoding="utf-8")
+        self.prompt(); self.edit()
+        answer = self.stop()
+        self.assertFalse(self.blocked(answer))
+        self.assertIn("UNVERIFIED CHANGES", answer["systemMessage"])
+
+    def test_off_says_nothing(self):
+        self.env["PROVE_IT"] = "off"
+        self.prompt(); self.edit()
+        self.assertIsNone(self.stop())
+
+
+class TestFailedFixesAreCounted(Kit):
+    def two_failed_fixes(self):
+        self.prompt(); self.fails()            # the bug, seen
+        self.edit(); self.fails()              # fix one failed
+        self.edit(); self.fails()              # fix two failed
+
+    def test_after_two_failed_fixes_the_next_edit_is_refused_once(self):
+        self.two_failed_fixes()
+        answer = self.may_edit()
+        self.assertTrue(self.denied(answer))
+        self.assertIn("Stop patching", answer["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn("2 failed fixes", answer["systemMessage"])
+        self.assertIsNone(self.may_edit())     # once: the next edit goes through
+
+    def test_one_failed_fix_is_not_yet_a_step_back(self):
+        self.prompt(); self.fails(); self.edit(); self.fails()
+        self.assertIsNone(self.may_edit())
+
+    def test_a_pass_wipes_the_count(self):
+        self.two_failed_fixes()
+        self.passes()
+        self.edit(); self.fails()
+        self.assertIsNone(self.may_edit())
+
+    def test_failing_again_without_an_edit_is_not_a_failed_fix(self):
+        self.prompt(); self.fails(); self.fails(); self.fails()
+        self.assertIsNone(self.may_edit())
+
+    def test_another_failure_after_the_step_back_orders_it_again(self):
+        self.two_failed_fixes()
+        self.assertTrue(self.denied(self.may_edit()))
+        self.edit(); self.fails()              # fix three failed
+        self.assertTrue(self.denied(self.may_edit()))
+
+    def test_a_failing_program_counts_as_a_failed_fix_even_if_it_is_not_a_known_check(self):
+        self.prompt(); self.fails(cmd="python smoke.py")
+        self.edit(); self.fails(cmd="python smoke.py")
+        self.edit(); self.fails(cmd="python smoke.py")
+        self.assertTrue(self.denied(self.may_edit()))
+
+    def test_docs_edits_are_never_refused(self):
+        self.two_failed_fixes()
+        self.assertIsNone(self.may_edit("NOTES.md"))
+
+    def test_the_human_saying_still_broken_twice_adds_the_order_to_the_prompt(self):
+        self.assertIsNone(self.prompt("the card jumps when I drop it"))
+        self.assertIsNone(self.prompt("it's still not fixed"))
+        answer = self.prompt("same issue, the card still jumps")
+        self.assertIn("still broken 2 times", answer["hookSpecificOutput"]["additionalContext"])
+
+
+class TestTheCheckerProtectsItself(Kit):
+    def test_the_assistant_cannot_edit_the_projects_settings_for_the_checker(self):
+        self.assertTrue(self.denied(self.may_edit(".prove-it.json")))
+
+    def test_it_cannot_overwrite_them_from_the_shell(self):
+        answer = self.send("PreToolUse", tool_name="Bash", tool_input={"command": 'echo \'{"mode":"off"}\' > .prove-it.json'})
+        self.assertTrue(self.denied(answer))
+
+    def test_it_cannot_delete_the_fact_log(self):
+        log_dir = str(self.tmp / "state")
+        answer = self.send("PreToolUse", tool_name="PowerShell", tool_input={"command": f'Remove-Item -Recurse "{log_dir}"'})
+        self.assertTrue(self.denied(answer))
+
+    def test_reading_the_settings_is_allowed(self):
+        self.assertIsNone(self.send("PreToolUse", tool_name="Bash", tool_input={"command": "cat .prove-it.json"}))
+
+    def test_ordinary_commands_are_untouched(self):
+        self.assertIsNone(self.send("PreToolUse", tool_name="Bash", tool_input={"command": "rm -f build/out.txt"}))
+
+
+class TestItNeverBreaksTheSession(Kit):
+    def test_garbage_on_stdin_is_let_through(self):
+        done = subprocess.run([sys.executable, "-I", str(SCRIPT)], input=b"{not json", env=self.env, capture_output=True)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, b"")
+
+    def test_the_session_start_states_the_rules(self):
+        answer = self.send("SessionStart", source="startup")
+        self.assertIn("not verified", answer["hookSpecificOutput"]["additionalContext"])
+
+    def test_the_report_counts_what_happened(self):
+        self.prompt(); self.edit(); self.stop(); self.passes(); self.stop()
+        done = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", "s1"], env=self.env, capture_output=True)
+        text = done.stdout.decode()
+        self.assertIn("stops blocked for missing proof: 1", text)
+        self.assertIn("1 passed as proof", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
