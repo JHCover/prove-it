@@ -39,8 +39,10 @@ Or try it for one session without installing, from a clone of this repo:
 
     claude --plugin-dir path/to/prove-it
 
-It needs `python` on the PATH (3.9 or later) and nothing else. To see what a session proved:
-`python path/to/prove-it/scripts/prove_it.py report`.
+It needs `python` on the PATH (3.9 or later) and nothing else. To see what the last session proved:
+`python path/to/prove-it/scripts/prove_it.py report`. For a copy installed through `/plugin`, its records are in
+the plugin's data folder, so point the report there first: set `PROVE_IT_STATE_DIR` to
+`~/.claude/plugins/data/prove-it-prove-it`.
 
 Once installed it also runs in headless sessions (`claude -p`). To switch it off for one run, set the environment
 variable `PROVE_IT=off`.
