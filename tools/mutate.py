@@ -42,6 +42,19 @@ MUTATIONS = [
     ("only a real check can be the judge", 'e.get("known") and (e.get("ok") is False or counted(e))]', '(e.get("ok") is False or counted(e))]'),
     ("a failing check left unsaid is named", "        if red:\n            return {\"systemMessage\": f\"prove-it: FAILING CHECK NOT REPORTED.", "        if False:\n            return {\"systemMessage\": f\"prove-it: FAILING CHECK NOT REPORTED."),
     ("off mode is silent", 'if not handler or cfg["mode"] == "off":', "if not handler:"),
+    ("next steps without a question are sent back", "    if not found or ASKS_HUMAN.search(said[found.start():]):\n        return None\n    items", "    if True:\n        return None\n    items"),
+    ("a question to the human lets the turn end", "if not found or ASKS_HUMAN.search(said[found.start():]):", "if not found:"),
+    ("only what follows the steps can excuse them", "ASKS_HUMAN.search(said[found.start():])", "ASKS_HUMAN.search(said)"),
+    ("the keep-going reminders stop at the limit", 'nudges >= cfg["carry_on_max"]:', "nudges >= 99:"),
+    ("headless runs are left alone", '(when == "interactive" and os.environ.get("CLAUDE_CODE_ENTRYPOINT", "cli") != "cli")', "False"),
+    ("keep-going can be switched off", 'if when == "off" or (', "if ("),
+    ("missing proof is asked for before the steps", 'if verdict and verdict.get("decision") == "block":   # proof comes first', "if False:"),
+    ("the receipt survives being sent back", 'if verdict and verdict.get("systemMessage"):\n        nudge["systemMessage"]', 'if False:\n        nudge["systemMessage"]'),
+    ("warn mode never sends it back", 'if cfg["mode"] != "block" or nudges', "if nudges"),
+    ("steps already done are a report", "if items and all(DONE_ITEM.search(ln) for ln in items):", "if False:"),
+    ("one undone step is enough to send it back", "if items and all(DONE_ITEM.search(ln) for ln in items):", "if items and any(DONE_ITEM.search(ln) for ln in items):"),
+    ("the environment switch sets keep-going", '        cfg["carry_on"] = os.environ["PROVE_IT_CARRY_ON"].lower()', "        pass"),
+    ("the keep-going count is per turn", 'nudges = sum(1 for e in turn if e.get("k") == "carryon")', 'nudges = sum(1 for e in read(session) if e.get("k") == "carryon")'),
 ]
 backup = SRC.with_suffix(".py.orig")
 shutil.copyfile(SRC, backup)

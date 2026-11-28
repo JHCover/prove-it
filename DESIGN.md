@@ -60,6 +60,15 @@ hard way: "a rule only in the role brief drifts, so the gate checks it.")
    cause, then made the real fix. The mechanism works. No test has yet produced a natural spiral, so whether it
    rescues a stuck session is unproven.
 
+6. Keep going (rule 4, 0.3.0, 2026-11-27). Jared: a long conversation "listed a bunch of steps that were next
+   then just sat there". Anthropic's Ralph Loop plugin re-feeds one task you start on purpose; nothing watched
+   ordinary turns. Rule 4 sends back a turn that ends on next steps and asks the human nothing, at most twice.
+   Two live `claude -p` trials on Haiku: with the rule in the session-start text, the assistant did the listed
+   follow-ups itself; told "do only that for now", it listed them, the hook sent it back once, and it asked the
+   human instead of overriding the instruction, which ended the turn. The first trial also showed that headless
+   runs report `CLAUDE_CODE_ENTRYPOINT=sdk-cli` (interactive is `cli`), which is how the rule leaves workers alone,
+   and that a list of steps already marked done would have been sent back; that case is now a report.
+
 Not yet tried live: the "still broken" counter on the human's side, subagents, `claude -p` workers.
 
 ## What came from where

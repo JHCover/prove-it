@@ -10,6 +10,8 @@ of facts per session (edits, commands and how they exited, the human's prompts) 
   Rule 3  Failed fixes are counted. After `stepback_after` failed fixes in a row, the next code edit is refused
           once, with an order to stop patching and find the cause. The human sees a notice.
           A human saying "still broken" twice gets the same order added to their prompt.
+  Rule 4  Keep going. A turn that ends with a list of next steps, and asks the human nothing, is blocked: do the
+          steps, or ask the one thing that needs the human. Interactive sessions only; at most `carry_on_max` times.
 
 A run is STRONG proof when it is a known check (tests, build, lint) or runs the edited code itself; WEAK when it
 runs some program the kit cannot tie to the change (allowed, and shown to the human); nothing otherwise.
@@ -35,6 +37,8 @@ DEFAULTS = {
     "ui_ext": [".html", ".css", ".scss", ".jsx", ".tsx", ".vue", ".svelte"],
     "exempt": ["docs/", ".claude/", ".github/", "node_modules/"],
     "verify": [],             # extra regexes for commands that are this project's real checks
+    "carry_on": "interactive",  # interactive (not in `claude -p` runs) | always | off
+    "carry_on_max": 2,        # keep-going reminders per turn before the turn is let go
 }
 VERIFY = [
     r"\bpytest\b", r"\bpython[\d.]*\s+(?:-\w+\s+)*-m\s+(?:pytest|unittest)\b", r"\bunittest\b",
@@ -64,6 +68,17 @@ STILL_BROKEN = re.compile(r"\bstill (?:not|broken|doesn['’]?t|isn['’]?t|does
                           r"failing|seeing|getting)\b|\bsame (?:issue|problem|bug|error|thing)\b|"
                           r"\b(?:didn['’]?t|did not|doesn['’]?t|does not) (?:work|fix|help|change anything)\b|"
                           r"\bnot fixed\b|\bno change\b", re.I)
+# Rule 4: the assistant says what it would do next...
+NEXT_STEPS = re.compile(r"\bnext steps?\b|\bwhat['’]?s next\b|\bremaining (?:steps|work|tasks|items)\b|\bstill to do\b|"
+                        r"\bleft to do\b|\bnext,? I(?:['’]ll| will| would| can| could)\b|"
+                        r"\bthe next (?:step|thing|task)s? (?:is|are|would be|will be)\b|\bI(?:['’]ll| will) (?:then|next)\b", re.I)
+# ...unless, from there on, it asks the human something or names something only the human can give.
+ASKS_HUMAN = re.compile(r"\?|\b(?:want me to|should I|shall I|would you like|do you want|let me know|tell me|your call|"
+                        r"your decision|up to you|for you|you(?:['’]ll| will)? need to|you can|you could|you should|"
+                        r"needs? (?:you|your)|waiting (?:on|for) (?:you|your)|once you|when you|after you|if you|"
+                        r"your (?:approval|go-ahead|go ahead|yes|ok|okay|answer|input|login|password|key|token|card|payment|review)|"
+                        r"approv\w*|sign in|log ?in|credentials?|blocked|can(?:no|['’])t (?:continue|proceed|go on))\b", re.I)
+DONE_ITEM = re.compile(r"\b(?:done|completed?|finished)\b|✓|✅|~~", re.I)
 LOOK_TOOL = re.compile(r"playwright|browser|chrome|screenshot", re.I)
 WRITES = re.compile(r">|\btee\b|Set-Content|Out-File|Add-Content|\bsed\b.*\s-i|\brm\b|\bdel\b|Remove-Item|\bmv\b|Move-Item|"
                     r"\bcp\b|Copy-Item|write_text|open\(|\bren\b|Rename-Item|Clear-Content", re.I)
@@ -73,7 +88,7 @@ PLAIN = ("Run the command plain: no pipe, no `|| true`, nothing chained after it
          "itself, so do not echo it.")
 
 RULES = (
-    "This project runs the prove-it kit. Three rules are enforced by hooks, from facts you cannot write yourself:\n"
+    "This project runs the prove-it kit. Four rules are enforced by hooks, from facts you cannot write yourself:\n"
     "1. If you change code, run the tests or the changed code itself AFTER your last edit and report the result. "
     "An edit after a run cancels that run. " + PLAIN + "\n"
     "2. If it truly cannot be run here, say so with the words \"not verified\", and say what you could not run and why. "
@@ -81,6 +96,8 @@ RULES = (
     "3. Failed fixes are counted. After two in a row the next edit is refused once: stop patching, gather the "
     "information you are missing (read the whole failing output, add logging, reproduce it small), state the cause, "
     "then fix that. Know how you will test before you start.\n"
+    "4. Do not end your turn with a list of next steps you could do yourself: do them. If one needs the human (a "
+    "decision, a login, money, an approval, anything public), ask them that plainly.\n"
     "For anything a person looks at (pages, layouts, animation), look at it yourself: open it and take a screenshot."
 )
 
@@ -127,6 +144,8 @@ def config(project):
         pass
     if os.environ.get("PROVE_IT", "").lower() in ("off", "warn", "block"):
         cfg["mode"] = os.environ["PROVE_IT"].lower()
+    if os.environ.get("PROVE_IT_CARRY_ON", "").lower() in ("off", "interactive", "always"):
+        cfg["carry_on"] = os.environ["PROVE_IT_CARRY_ON"].lower()
     return cfg
 
 
@@ -386,6 +405,43 @@ def on_post_fail(inp, cfg):
 def on_stop(inp, cfg):
     session = inp.get("session_id")
     turn = this_turn(read(session))
+    verdict = proof_verdict(inp, cfg, session, turn)
+    if verdict and verdict.get("decision") == "block":   # proof comes first
+        return verdict
+    nudge = carry_on(inp, cfg, session, turn)
+    if not nudge:
+        return verdict
+    if verdict and verdict.get("systemMessage"):
+        nudge["systemMessage"] = " ".join(m for m in (verdict["systemMessage"], nudge.get("systemMessage")) if m)
+    return nudge
+
+
+def carry_on(inp, cfg, session, turn):
+    """Rule 4. The turn ends on a list of next steps and asks the human nothing: send the assistant back to do them."""
+    when = str(cfg["carry_on"]).lower()
+    if when == "off" or (when == "interactive" and os.environ.get("CLAUDE_CODE_ENTRYPOINT", "cli") != "cli"):
+        return None
+    said = inp.get("last_assistant_message") or ""
+    found = NEXT_STEPS.search(said)
+    if not found or ASKS_HUMAN.search(said[found.start():]):
+        return None
+    items = [ln for ln in said[found.end():].splitlines() if re.match(r"\s*(?:[-*•]|\d+[.)])\s", ln)]
+    if items and all(DONE_ITEM.search(ln) for ln in items):   # a list of steps already done is a report
+        return None
+    nudges = sum(1 for e in turn if e.get("k") == "carryon")
+    if cfg["mode"] != "block" or nudges >= cfg["carry_on_max"]:
+        return {"systemMessage": "prove-it: the assistant listed next steps and stopped without asking you anything"
+                                 + (f", after {nudges} reminders." if nudges else ".")}
+    log(session, k="carryon", n=nudges + 1)
+    return {"decision": "block", "reason": (
+        "prove-it: you ended your turn with next steps and asked the human nothing. If you can do those steps "
+        "yourself, do them now, and prove each change as usual. If one needs the human (a decision, a login, money, "
+        "an approval, anything public), stop there and ask them that plainly. If the work is truly finished, say so "
+        "in one line." + (" This is the last reminder." if nudges + 1 >= cfg["carry_on_max"] else ""))}
+
+
+def proof_verdict(inp, cfg, session, turn):
+    """Rules 1 and 2 at the end of a turn: a block, a notice for the human, or nothing."""
     edits = [i for i, e in enumerate(turn) if e.get("k") == "edit" and e.get("code")]
     if not edits:
         return None
@@ -472,6 +528,7 @@ def report(session=None):
           f"{sum(1 for e in runs if e.get('ok') and (e.get('hidden') or e.get('empty')))} did not count)")
     print(f"  stops blocked for missing proof: {sum(1 for e in ev if e.get('k') == 'block')}   "
           f"step-backs ordered: {sum(1 for e in ev if e.get('k') == 'stepback')}   "
+          f"sent back to finish listed steps: {sum(1 for e in ev if e.get('k') == 'carryon')}   "
           f"'still broken' from the human: {sum(1 for e in ev if e.get('k') == 'prompt' and e.get('still'))}")
 
 

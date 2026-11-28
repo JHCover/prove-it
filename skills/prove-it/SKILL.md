@@ -47,6 +47,12 @@ Do not delete, skip, weaken or rename a test to get a pass. Fix the code. A test
 They are looking at something you did not run. Do not patch again. Reproduce what they see, the way they hit it,
 then follow the steps above. If it has failed many times, the ask itself may be wrong: go back to the human.
 
+## Before you end your turn
+
+If you are about to finish with a list of next steps you could do yourself, do them now instead. Stop only for
+something that needs the human: a decision, a login, money, an approval, anything public. Then ask them that one
+thing plainly. If the human told you to stop at a certain point, stop there and say what is left.
+
 ## The checker's own files
 
 `.prove-it.json`, the kit's scripts and its log belong to the human. If a rule is wrong for this project, say which

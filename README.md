@@ -6,7 +6,7 @@ the patch-on-patch spiral when a fix keeps failing. By Jared Cover, [Coding Cove
 It decides from facts the assistant cannot write itself: which files it edited, which commands ran, and how they
 exited.
 
-## The three rules
+## The four rules
 
 1. **No silent unverified change.** If the assistant changed code this turn, it must run the tests or the changed
    code after its last edit. Otherwise it cannot end its turn. An edit after a run cancels that run.
@@ -15,6 +15,9 @@ exited.
 3. **Failed fixes are counted.** After two failed fixes in a row, the next edit is refused once and the assistant
    is ordered to stop patching and find the cause. If you say "still broken" twice, the same order goes in with
    your message.
+4. **Keep going.** If the assistant ends its turn with a list of next steps and asks you nothing, it is sent back
+   to do them. If a step needs you (a decision, a login, money, an approval), it asks you that instead. A list of
+   steps already done is a report and is left alone. Interactive sessions only; `claude -p` runs are left alone.
 
 You see a one-line notice at the end of each turn that changed code:
 
@@ -26,6 +29,7 @@ You see a one-line notice at the end of each turn that changed code:
 | `NOT PASSING` | The project's check failed after the last edit, and the assistant says so |
 | `FAILING CHECK NOT REPORTED` | The check failed and the assistant ended its turn without saying so |
 | `UNVERIFIED CHANGES` | It ended its turn without running anything, after two reminders |
+| `listed next steps and stopped without asking you anything` | Rule 4: it was sent back twice and still stopped on a list |
 | `N failed fixes in a row` | The step back was ordered |
 
 ## Install
@@ -56,12 +60,16 @@ Put a `.prove-it.json` in the project root. Every key is optional.
   "mode": "block",
   "max_blocks": 2,
   "stepback_after": 2,
+  "carry_on": "interactive",
+  "carry_on_max": 2,
   "verify": ["\\bmake smoke\\b", "\\bscripts/check\\.ps1\\b"],
   "exempt": ["docs/", "fixtures/"]
 }
 ```
 
 - `mode`: `block`, `warn` (notices only, never blocks) or `off`. The environment variable `PROVE_IT` overrides it.
+- `carry_on`: when rule 4 applies: `interactive` (the default), `always` (headless runs too) or `off`. The
+  environment variable `PROVE_IT_CARRY_ON` overrides it for one run.
 - `verify`: extra patterns for commands that are this project's real checks.
 - The assistant cannot edit this file, the kit's scripts or its log. That is deliberate.
 
@@ -76,7 +84,7 @@ Put a `.prove-it.json` in the project root. Every key is optional.
 
 ## Checking the kit itself
 
-    python -m unittest discover -s tests     49 tests: each feeds the hooks what Claude Code would send
+    python -m unittest discover -s tests     65 tests: each feeds the hooks what Claude Code would send
     python tools/mutate.py                   breaks each rule in turn; every break must turn a test red
 
 Tried live on 2026-11-25 with real Claude Code sessions (see `DESIGN.md`), and compared with plain Claude Code

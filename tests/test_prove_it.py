@@ -22,6 +22,8 @@ class Kit(unittest.TestCase):
         self.env = dict(os.environ, PROVE_IT_STATE_DIR=str(self.tmp / "state"), CLAUDE_PROJECT_DIR=str(self.project))
         self.env.pop("PROVE_IT", None)
         self.env.pop("CLAUDE_PLUGIN_ROOT", None)
+        self.env["CLAUDE_CODE_ENTRYPOINT"] = "cli"   # an interactive session unless a test says otherwise
+        self.env.pop("PROVE_IT_CARRY_ON", None)
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -312,6 +314,91 @@ class TestTheCheckerProtectsItself(Kit):
         self.assertIsNone(self.send("PreToolUse", tool_name="Bash", tool_input={"command": "rm -f build/out.txt"}))
 
 
+STEPS = "I wired up the deck list.\n\nNext steps:\n1. Add the discard pile\n2. Test a full game\n3. Deploy"
+
+
+class TestKeepGoing(Kit):
+    def test_a_list_of_next_steps_with_no_question_is_sent_back(self):
+        self.prompt()
+        answer = self.stop(STEPS)
+        self.assertTrue(self.blocked(answer))
+        self.assertIn("do them now", answer["reason"])
+
+    def test_a_question_to_the_human_lets_the_turn_end(self):
+        self.prompt()
+        self.assertIsNone(self.stop(STEPS + "\n\nWant me to start on the discard pile?"))
+
+    def test_a_step_that_needs_the_human_lets_the_turn_end(self):
+        self.prompt()
+        self.assertIsNone(self.stop(STEPS + " once you approve the server cost."))
+
+    def test_a_question_before_the_steps_does_not_count(self):
+        self.prompt()
+        self.assertTrue(self.blocked(self.stop("You asked why it broke? A stale cache.\n\n" + STEPS)))
+
+    def test_a_finished_turn_is_untouched(self):
+        self.prompt()
+        self.assertIsNone(self.stop("Done. The deck list loads and all 40 tests pass."))
+
+    def test_it_reminds_twice_then_lets_go_and_tells_the_human(self):
+        self.prompt()
+        self.assertTrue(self.blocked(self.stop(STEPS)))
+        second = self.stop(STEPS)
+        self.assertTrue(self.blocked(second))
+        self.assertIn("last reminder", second["reason"])
+        third = self.stop(STEPS)
+        self.assertFalse(self.blocked(third))
+        self.assertIn("listed next steps", third["systemMessage"])
+
+    def test_a_new_prompt_starts_the_count_again(self):
+        self.prompt(); self.stop(STEPS); self.stop(STEPS)
+        self.prompt()
+        self.assertTrue(self.blocked(self.stop(STEPS)))
+
+    def test_headless_runs_are_left_alone(self):
+        self.env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-cli"
+        self.prompt()
+        self.assertIsNone(self.stop(STEPS))
+
+    def test_steps_already_done_are_a_report(self):
+        self.prompt()
+        self.assertIsNone(self.stop("Next steps:\n- Added the discard pile (done)\n- Tested a full game: done"))
+
+    def test_one_step_left_undone_is_still_sent_back(self):
+        self.prompt()
+        self.assertTrue(self.blocked(self.stop("Next steps:\n- Added the discard pile (done)\n- Deploy it")))
+
+    def test_an_environment_switch_turns_it_on_for_a_headless_run(self):
+        self.env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-cli"
+        self.env["PROVE_IT_CARRY_ON"] = "always"
+        self.prompt()
+        self.assertTrue(self.blocked(self.stop(STEPS)))
+
+    def test_it_can_be_switched_off_per_project(self):
+        (self.project / ".prove-it.json").write_text('{"carry_on": "off"}', encoding="utf-8")
+        self.prompt()
+        self.assertIsNone(self.stop(STEPS))
+
+    def test_warn_mode_only_tells_the_human(self):
+        (self.project / ".prove-it.json").write_text('{"mode": "warn"}', encoding="utf-8")
+        self.prompt()
+        answer = self.stop(STEPS)
+        self.assertFalse(self.blocked(answer))
+        self.assertIn("listed next steps", answer["systemMessage"])
+
+    def test_missing_proof_is_asked_for_first(self):
+        self.prompt(); self.edit()
+        answer = self.stop(STEPS)
+        self.assertTrue(self.blocked(answer))
+        self.assertIn("nothing has run it", answer["reason"])
+
+    def test_a_proven_change_with_steps_left_gets_the_receipt_and_is_sent_back(self):
+        self.prompt(); self.edit(); self.passes()
+        answer = self.stop(STEPS)
+        self.assertTrue(self.blocked(answer))
+        self.assertIn("verified after the last edit", answer["systemMessage"])
+
+
 class TestItNeverBreaksTheSession(Kit):
     def test_garbage_on_stdin_is_let_through(self):
         done = subprocess.run([sys.executable, "-I", str(SCRIPT)], input=b"{not json", env=self.env, capture_output=True)
@@ -328,6 +415,11 @@ class TestItNeverBreaksTheSession(Kit):
         text = done.stdout.decode()
         self.assertIn("stops blocked for missing proof: 1", text)
         self.assertIn("1 passed as proof", text)
+
+    def test_the_report_counts_keep_going_reminders(self):
+        self.prompt(); self.stop(STEPS)
+        done = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", "s1"], env=self.env, capture_output=True)
+        self.assertIn("sent back to finish listed steps: 1", done.stdout.decode())
 
 
 if __name__ == "__main__":
