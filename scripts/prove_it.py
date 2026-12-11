@@ -9,6 +9,8 @@ of facts per session (edits, commands and how they exited, the human's prompts) 
           something (not "collected 0 items"). Looking at a page with a browser tool counts for UI work.
   Rule 3  Failed fixes are counted. After `stepback_after` failed fixes in a row, the next code edit is refused
           once, with an order to stop patching and find the cause. The human sees a notice.
+          If the same command needs a second step back, code edits stay refused until the cause is written to a
+          file (what fails, the evidence, the cause, the test).
           A human saying "still broken" twice gets the same order added to their prompt.
   Rule 4  Keep going. A turn that ends with a list of next steps, and asks the human nothing, is blocked: do the
           steps, or ask the one thing that needs the human. Interactive sessions only; at most `carry_on_max` times.
@@ -30,6 +32,7 @@ DEFAULTS = {
     "mode": "block",          # block | warn (notices only) | off
     "max_blocks": 2,          # stop-blocks per turn before the turn is let go with a notice to the human
     "stepback_after": 2,      # failed fixes in a row before the next edit is refused once
+    "cause_after": 2,         # step-backs on the same failing command before edits stay refused until a cause file exists
     "receipts": True,         # tell the human what proved the change
     "code_ext": [".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".java", ".kt", ".cs", ".go", ".rs", ".php", ".rb",
                  ".swift", ".c", ".cc", ".cpp", ".h", ".hpp", ".lua", ".sql", ".sh", ".ps1", ".html", ".css", ".scss",
@@ -95,7 +98,8 @@ RULES = (
     "Never report a change as done, fixed or working without one of the two.\n"
     "3. Failed fixes are counted. After two in a row the next edit is refused once: stop patching, gather the "
     "information you are missing (read the whole failing output, add logging, reproduce it small), state the cause, "
-    "then fix that. Know how you will test before you start.\n"
+    "then fix that. If the same check needs a second step back, edits stay refused until you write the cause to the file "
+    "named in the refusal. Know how you will test before you start.\n"
     "4. Do not end your turn with a list of next steps you could do yourself: do them. If one needs the human (a "
     "decision, a login, money, an approval, anything public), ask them that plainly.\n"
     "For anything a person looks at (pages, layouts, animation), look at it yourself: open it and take a screenshot."
@@ -279,6 +283,20 @@ def failed_fixes(events):
     return count, last_fail
 
 
+def cause_path(session):
+    """Where the assistant writes the cause of a stubborn failure. Kept apart from the fact log so it may write it."""
+    base = os.environ.get("PROVE_IT_CAUSE_DIR") or str(Path.home() / ".claude" / "causes")
+    return Path(base) / (re.sub(r"[^A-Za-z0-9_-]", "_", session or "unknown")[:80] + ".md")
+
+
+def cause_written(session, since):
+    p = cause_path(session)
+    try:
+        return p.stat().st_mtime >= since and len(p.read_text(encoding="utf-8", errors="replace").strip()) >= 80
+    except OSError:
+        return False
+
+
 def names(paths, limit=5):
     seen = list(dict.fromkeys(paths))
     return ", ".join(seen[:limit]) + (f" and {len(seen) - limit} more" if len(seen) > limit else "")
@@ -346,17 +364,28 @@ def on_pre_tool(inp, cfg):
     count, last_fail = failed_fixes(events)
     if count < cfg["stepback_after"] or last_fail is None:
         return None
-    if any(e.get("k") == "stepback" for e in events[last_fail:]):   # already ordered since this failure
-        return None
-    log(session, k="stepback", fixes=count)
     fail = events[last_fail]
+    same = [e for e in events if e.get("k") == "stepback" and e.get("cmd") == fail.get("cmd")]
+    strict = cfg["mode"] == "block" and len(same) + 1 >= cfg["cause_after"]
+    cause = str(cause_path(session)).replace("\\", "/")
+    demand = (f" This command has now needed a step back {len(same) + 1} times, so edits to code stay refused until you "
+              f"write the cause to {cause} (what fails, the evidence you read, the cause, and the test that will prove "
+              "the fix), or hand the problem to a fresh agent with that same write-up.")
+    if any(e.get("k") == "stepback" for e in events[last_fail:]):   # already ordered since this failure
+        last = [e for e in events[last_fail:] if e.get("k") == "stepback"][-1]
+        if not last.get("strict") or cause_written(session, last.get("t", 0)):
+            return None
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                       "permissionDecisionReason": "prove-it: still refused." + demand}}
+    log(session, k="stepback", fixes=count, cmd=fail.get("cmd"), strict=strict)
     order = (f"prove-it: {count} fixes in a row have failed (`{shown(fail.get('cmd'))}` still exits "
              f"{fail.get('exit')}). Stop patching. Before any more edits: (1) read the whole failing output, not the "
              "last lines; (2) get the information you are missing: add logging, reproduce it in the smallest case, "
              "check what actually runs; (3) tell the human in two sentences what the cause is and how you know. "
              "Consider undoing the failed attempts first. Then make one change that fixes that cause."
              + (" This has gone on long enough that you should ask the human how to proceed."
-                if count >= cfg["stepback_after"] + 2 else ""))
+                if count >= cfg["stepback_after"] + 2 else "")
+             + (demand if strict else ""))
     if cfg["mode"] != "block":
         return {"systemMessage": f"prove-it: {count} failed fixes in a row. A step back is due."}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",

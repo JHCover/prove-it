@@ -19,7 +19,8 @@ class Kit(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="proveit_"))
         self.project = self.tmp / "project"
         self.project.mkdir()
-        self.env = dict(os.environ, PROVE_IT_STATE_DIR=str(self.tmp / "state"), CLAUDE_PROJECT_DIR=str(self.project))
+        self.env = dict(os.environ, PROVE_IT_STATE_DIR=str(self.tmp / "state"), CLAUDE_PROJECT_DIR=str(self.project),
+                        PROVE_IT_CAUSE_DIR=str(self.tmp / "causes"))
         self.env.pop("PROVE_IT", None)
         self.env.pop("CLAUDE_PLUGIN_ROOT", None)
         self.env["CLAUDE_CODE_ENTRYPOINT"] = "cli"   # an interactive session unless a test says otherwise
@@ -281,6 +282,30 @@ class TestFailedFixesAreCounted(Kit):
         self.prompt(); self.fails(cmd="python smoke.py")
         self.edit(); self.fails(cmd="python smoke.py")
         self.edit(); self.fails(cmd="python smoke.py")
+        self.assertTrue(self.denied(self.may_edit()))
+
+    def test_a_second_step_back_on_the_same_command_holds_edits_until_the_cause_is_written(self):
+        self.two_failed_fixes()
+        self.assertTrue(self.denied(self.may_edit()))      # first step back: refused once
+        self.assertIsNone(self.may_edit())
+        self.edit(); self.fails()                          # fix three failed: second step back
+        answer = self.may_edit()
+        self.assertTrue(self.denied(answer))
+        self.assertIn("write the cause", answer["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertTrue(self.denied(self.may_edit()))      # still refused: no cause yet
+        self.assertIsNone(self.may_edit("NOTES.md"))       # writing notes is allowed
+        cause = self.tmp / "causes" / "s1.md"
+        cause.parent.mkdir(parents=True, exist_ok=True)
+        cause.write_text("Fails: test_total. Evidence: full output shows rounding at line 40. Cause: float sum. "
+                         "Test: test_total with three items.", encoding="utf-8")
+        self.assertIsNone(self.may_edit())                 # cause written: edits go through
+
+    def test_a_short_cause_does_not_count(self):
+        self.two_failed_fixes(); self.may_edit()
+        self.edit(); self.fails(); self.may_edit()
+        cause = self.tmp / "causes" / "s1.md"
+        cause.parent.mkdir(parents=True, exist_ok=True)
+        cause.write_text("dunno", encoding="utf-8")
         self.assertTrue(self.denied(self.may_edit()))
 
     def test_docs_edits_are_never_refused(self):

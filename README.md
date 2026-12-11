@@ -13,8 +13,9 @@ exited.
 2. **Or say so.** If it cannot be run here, the assistant says "not verified" and why. That is accepted, and you
    are told.
 3. **Failed fixes are counted.** After two failed fixes in a row, the next edit is refused once and the assistant
-   is ordered to stop patching and find the cause. If you say "still broken" twice, the same order goes in with
-   your message.
+   is ordered to stop patching and find the cause. If the same check needs a second step back, code edits stay
+   refused until the assistant writes down the cause: what fails, the evidence, the cause and the test that will
+   prove the fix. If you say "still broken" twice, the same order goes in with your message.
 4. **Keep going.** If the assistant ends its turn with a list of next steps and asks you nothing, it is sent back
    to do them. If a step needs you (a decision, a login, money, an approval), it asks you that instead. A list of
    steps already done is a report and is left alone. Interactive sessions only; `claude -p` runs are left alone.
