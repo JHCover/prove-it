@@ -506,6 +506,25 @@ class TestTokenGuards(Kit):
         self.assertIn("prove_it.py\" run -- python -m pytest -q", answer["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertIsNone(self.may_run(f'python "{SCRIPT}" run -- python -m pytest -q'))
 
+    def test_a_check_after_cd_keeps_its_folder_when_sent_to_the_wrapper(self):
+        self.config(test_lock=True)
+        answer = self.may_run("cd /c/w/client && npx vitest run src/Arena")
+        self.assertIn('cd /c/w/client && python "', answer["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn('run -- npx vitest run src/Arena', answer["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(self.may_run(f'cd /c/w/client && python "{SCRIPT}" run -- npx vitest run src/Arena'))
+
+    def test_wrapped_reruns_after_cd_are_counted_as_the_same_check(self):
+        self.prompt(); self.edit()
+        wrapped = f'cd /c/w && python "{SCRIPT}" run -- npx vitest run'
+        for _ in range(2):
+            self.send("PostToolUse", tool_name="Bash", tool_input={"command": wrapped}, tool_response={"stdout": "x"})
+        self.assertTrue(self.denied(self.may_run(wrapped)))
+
+    def test_reading_with_errors_discarded_is_not_a_write_to_the_checker(self):
+        answer = self.may_run("cat .prove-it.json 2>/dev/null")
+        self.assertFalse(self.denied(answer))
+        self.assertTrue(self.denied(self.may_run("echo '{}' > .prove-it.json")))
+
     def test_a_new_agent_is_held_when_memory_is_low(self):
         self.config(min_free_ram_gb=100000)
         answer = self.send("PreToolUse", tool_name="Agent", tool_input={"prompt": "build it"})

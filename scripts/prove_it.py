@@ -110,14 +110,27 @@ SHELL_TOOLS = {"Bash", "PowerShell"}
 PLAIN = ("Run the command plain: no pipe, no `|| true`, nothing chained after it. The tool reports the exit status "
          "itself, so do not echo it.")
 SELF = str(Path(__file__).resolve()).replace("\\", "/")
-# `python [-I] "<path>/prove_it.py" run [--] <command>`: the command it wraps is what counts.
-WRAPPED = re.compile(r"^\s*(?:&\s*)?python[\d.]*(?:\.exe)?\s+(?:-\w+\s+)*"
+# A leading "cd <folder> &&" (or "Set-Location <folder>;") that only picks where the command runs.
+CD_PREFIX = r"(?:(?:cd|Set-Location|pushd)\s+(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)\s*(?:&&|;)\s*)?"
+# `[cd <folder> &&] python [-I] "<path>/prove_it.py" run [--] <command>`: the command it wraps is what counts.
+WRAPPED = re.compile(r"^\s*(?P<cd>" + CD_PREFIX + r")(?:&\s*)?python[\d.]*(?:\.exe)?\s+(?:-\w+\s+)*"
                      r"(?:\"[^\"]*prove_it\.py\"|'[^']*prove_it\.py'|\S*prove_it\.py)\s+run\s+(?:--\s+)?", re.I)
+SPLIT_CD = re.compile(r"^\s*(?P<cd>" + CD_PREFIX + r")(?P<rest>.*)$", re.I | re.S)
+# Redirections that write nothing a person keeps.
+HARMLESS = re.compile(r"\d?>&\d|\d?>\s*(?:/dev/null|\$null|nul)\b", re.I)
 
 
 def unwrapped(cmd):
-    """The command a `prove_it.py run` line runs, or the line itself."""
-    return WRAPPED.sub("", str(cmd or ""), count=1)
+    """The command a `prove_it.py run` line runs (with its "cd <folder> &&" kept), or the line itself."""
+    cmd = str(cmd or "")
+    m = WRAPPED.match(cmd)
+    return m.group("cd") + cmd[m.end():] if m else cmd
+
+
+def wrap_hint(cmd):
+    """How to run a command through `prove_it.py run`: any "cd <folder> &&" stays in front of it."""
+    m = SPLIT_CD.match(cmd)
+    return f"{m.group('cd')}python \"{SELF}\" run -- {m.group('rest').strip()}"
 
 RULES = (
     "This project runs the prove-it kit. Five rules are enforced by hooks, from facts you cannot write yourself:\n"
@@ -362,7 +375,7 @@ def touches_checker(inp):
                 or any(p == o or p.startswith(o + "/") for o in own_places()))
     if tool in SHELL_TOOLS:
         cmd = str(ti.get("command") or "").replace("\\", "/").lower()
-        return bool(WRITES.search(cmd)) and (".prove-it.json" in cmd or "/prove-it.json" in cmd
+        return bool(WRITES.search(HARMLESS.sub(" ", cmd))) and (".prove-it.json" in cmd or "/prove-it.json" in cmd
                                              or any(o in cmd for o in own_places()))
     return False
 
@@ -466,8 +479,9 @@ def budget_guard(inp, cfg):
         if cfg["test_lock"] and known and not WRAPPED.match(raw):
             return refuse(cfg, session, "lock", (
                 "checks on this machine take turns, so they do not slow each other into timeouts. Run it as "
-                f"`python \"{SELF}\" run -- {cmd}` (it waits for its turn and stops the command if it hangs). "
-                "Keep it plain: one command, no pipes."), f"a check was sent to wait its turn: `{shown(cmd)}`.")
+                f"`{wrap_hint(cmd)}` (it waits for its turn and stops the command if it hangs). Keep it plain: one "
+                "command after `run --`, no pipes; for two checks, run them one after the other."),
+                f"a check was sent to wait its turn: `{shown(cmd)}`.")
         n = repeats(events, cmd, inp.get("agent_id"))
         limit = cfg["rerun_max"] if proof else cfg["poll_max"]
         if limit and n >= limit:
