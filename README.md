@@ -6,7 +6,7 @@ the patch-on-patch spiral when a fix keeps failing. By Jared Cover, [Coding Cove
 It decides from facts the assistant cannot write itself: which files it edited, which commands ran, and how they
 exited.
 
-## The six rules
+## The seven rules
 
 1. **No silent unverified change.** If the assistant changed code this turn, it must run the tests or the changed
    code after its last edit. Otherwise it cannot end its turn. An edit after a run cancels that run.
@@ -40,6 +40,22 @@ exited.
    turn changed code, it is sent back once to write down what was decided, or to say "no new decision". In a test
    on a large codebase, this step stopped the assistant from building over a written rule (0 of 9 runs, against 4
    of 9 without it).
+7. **Leave it better** (on when you set `cleanup_min` and name a linter). A commit is refused unless the files it
+   touches end up with fewer linter warnings than they had: 20% of the old ones by default, at least
+   `cleanup_min`, at most 25 per commit. New warnings cancel fixes, so new code has to be clean too. The files you
+   work in most get cleaned first, with no big-bang refactor. If nothing can be fixed safely, the assistant writes
+   `no-cleanup: <why>` in the commit message, and you are told.
+
+   ```json
+   {
+     "cleanup_min": 1, "cleanup_share": 0.2, "cleanup_max": 25,
+     "linters": [{"ext": [".ts", ".tsx"], "root": "package.json",
+                  "cmd": "npx eslint --format unix --stdin --stdin-filename {file}"}]
+   }
+   ```
+
+   The file's content goes to the linter on stdin; every output line holding `:line:col` counts as one warning.
+   `root` is a file that marks the folder the linter runs from. Write paths in `cmd` with forward slashes.
 
 You see a one-line notice at the end of each turn that changed code:
 
@@ -125,7 +141,7 @@ Put a `.prove-it.json` in the project root. Every key is optional.
 
 ## Checking the kit itself
 
-    python -m unittest discover -s tests     95 tests: each feeds the hooks what Claude Code would send
+    python -m unittest discover -s tests     103 tests: each feeds the hooks what Claude Code would send
     python tools/mutate.py                   breaks each rule in turn; every break must turn a test red
 
 Tried live on 2026-11-25 with real Claude Code sessions (see `DESIGN.md`), and compared with plain Claude Code

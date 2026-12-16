@@ -643,6 +643,91 @@ class TestCompareFirst(Kit):
         self.assertIsNone(self.may_edit())
 
 
+LINT = """import sys
+name = sys.argv[1]
+for i, line in enumerate(sys.stdin.read().splitlines(), 1):
+    if "TODO" in line:
+        print(f"{name}:{i}:1: todo left")
+"""
+
+
+class TestLeaveItBetter(Kit):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.project
+        (self.tmp / "lint.py").write_text(LINT, encoding="utf-8")
+        cmd = f'{sys.executable.replace(chr(92), "/")} {str(self.tmp / "lint.py").replace(chr(92), "/")} {{file}}'
+        (self.project / ".prove-it.json").write_text(json.dumps(
+            {"cleanup_min": 1, "linters": [{"ext": [".py"], "cmd": cmd}]}), encoding="utf-8")
+        for args in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+            subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
+        self.write("calc.py", "a = 1  # TODO\nb = 2  # TODO\nc = 3\n")
+        subprocess.run(["git", "-C", str(self.repo), "add", "calc.py"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "start"], check=True, capture_output=True)
+
+    def write(self, name, text):
+        (self.repo / name).write_text(text, encoding="utf-8")
+
+    def stage(self, name, text):
+        self.write(name, text)
+        subprocess.run(["git", "-C", str(self.repo), "add", name], check=True, capture_output=True)
+
+    def may_commit(self, cmd='git commit -m "change"'):
+        return self.send("PreToolUse", tool_name="Bash", tool_input={"command": cmd})
+
+    def test_a_commit_that_fixes_nothing_old_is_sent_back(self):
+        self.stage("calc.py", "a = 1  # TODO\nb = 2  # TODO\nc = 4\n")
+        answer = self.may_commit()
+        self.assertTrue(self.denied(answer))
+        reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("had 2 linter warnings before and have 2 now", reason)
+        self.assertIn("calc.py: calc.py:1:1: todo left", reason)
+
+    def test_a_commit_that_fixes_one_passes(self):
+        self.stage("calc.py", "a = 1\nb = 2  # TODO\nc = 4\n")
+        self.assertIsNone(self.may_commit())
+
+    def test_a_new_warning_cancels_a_fix(self):
+        self.stage("calc.py", "a = 1\nb = 2  # TODO\nc = 4  # TODO\n")
+        self.assertIn("fixed 0", self.may_commit()["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_a_clean_file_owes_nothing_but_a_new_file_must_be_clean(self):
+        self.stage("new.py", "x = 1\n")
+        self.assertIsNone(self.may_commit())
+        self.stage("new.py", "x = 1  # TODO\n")
+        self.assertIn("added 1", self.may_commit()["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_commit_all_counts_the_working_files(self):
+        self.write("calc.py", "a = 1\nb = 2\nc = 3\n")
+        self.assertIsNone(self.may_commit('git commit -am "tidy"'))
+        self.write("calc.py", "a = 1  # TODO\nb = 2  # TODO\nc = 9\n")
+        self.assertTrue(self.denied(self.may_commit(f'git -C "{self.repo}" commit -a -m "x"')))
+
+    def test_a_stated_reason_lets_it_through_and_the_human_is_told(self):
+        self.stage("calc.py", "a = 1  # TODO\nb = 2  # TODO\nc = 4\n")
+        answer = self.may_commit('git commit -m "hotfix" -m "no-cleanup: release is blocked"')
+        self.assertFalse(self.denied(answer))
+        self.assertIn("skipped the clean-up rule", answer["systemMessage"])
+
+    def test_the_amount_owed_scales_with_the_mess_up_to_a_cap(self):
+        cfg = json.loads((self.project / ".prove-it.json").read_text(encoding="utf-8"))
+        cfg.update(cleanup_share=0.5, cleanup_max=3)
+        (self.project / ".prove-it.json").write_text(json.dumps(cfg), encoding="utf-8")
+        messy = "".join(f"v{i} = {i}  # TODO\n" for i in range(10))
+        self.stage("messy.py", messy)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "mess"], check=True, capture_output=True)
+        self.stage("messy.py", messy.replace("  # TODO", "", 2))   # 2 fixed; half of 10 capped at 3 is owed
+        reason = self.may_commit()["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("at least 3 fewer", reason)
+        self.stage("messy.py", messy.replace("  # TODO", "", 3))
+        self.assertIsNone(self.may_commit())
+
+    def test_it_is_off_by_default(self):
+        (self.project / ".prove-it.json").write_text("{}", encoding="utf-8")
+        self.stage("calc.py", "a = 1  # TODO\nb = 2  # TODO\nc = 4\n")
+        self.assertIsNone(self.may_commit())
+
+
 class TestTheRunWrapper(Kit):
     def run_wrapped(self, *argv, **cfg):
         if cfg:

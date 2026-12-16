@@ -29,6 +29,9 @@ of facts per session (edits, commands and how they exited, the human's prompts) 
           order to compare the request with the record and ask about repeats and conflicts; a code edit is refused
           until the record has been read this turn; a turn that changed code is sent back once to record what was
           decided (or to say "no new decision").
+  Rule 7  Leave it better (on when `cleanup_min` > 0 and `linters` are set). A `git commit` is refused unless the
+          files it touches have fewer linter warnings than before: `cleanup_share` of the old ones, at least
+          `cleanup_min`, at most `cleanup_max`. `no-cleanup: <why>` in the message lets it through and tells the human.
 
 A run is STRONG proof when it is a known check (tests, build, lint) or runs the edited code itself; WEAK when it
 runs some program the kit cannot tie to the change (allowed, and shown to the human); nothing otherwise.
@@ -68,6 +71,14 @@ DEFAULTS = {
     "long_context_tokens": 150000,  # tell the human when this conversation passes this size
     # Rule 6: compare first. The path of the project's decisions record (for example "docs/DECISIONS.md"); "" is off.
     "compare_first": "",
+    # Rule 7: leave it better. A commit must fix this share of the old linter warnings in the files it touches, at
+    # least cleanup_min and at most cleanup_max of them (never more than there are). cleanup_min 0 is off.
+    "cleanup_min": 0,
+    "cleanup_share": 0.2,
+    "cleanup_max": 25,
+    # The linters that count them: [{"ext": [".ts"], "cmd": "npx eslint --format unix --stdin --stdin-filename {file}",
+    # "root": "package.json"}]. The file's content goes on stdin; each output line with ":line:col" is one warning.
+    "linters": [],
 }
 VERIFY = [
     r"\bpytest\b", r"\bpython[\d.]*\s+(?:-\w+\s+)*-m\s+(?:pytest|unittest)\b", r"\bunittest\b",
@@ -443,6 +454,137 @@ def record_verdict(inp, cfg, session, turn):
         "asked, what you chose, anything it replaces). If nothing was decided, say \"no new decision\" in one line.")}
 
 
+# ------------------------------------------------------------------ rule 7: leave it better
+
+GIT_COMMIT = re.compile(r"^\s*git\s+(?:-C\s+(?P<dir>\"[^\"]+\"|'[^']+'|\S+)\s+)?(?:-c\s+\S+\s+)*commit\b(?P<args>.*)$",
+                        re.I | re.S)
+WARNING_LINE = re.compile(r":\d+:\d+")
+
+
+def commit_target(cmd, cwd):
+    """(repo folder, commit arguments) when the shell line makes a git commit, else None."""
+    here = str(cwd or ".")
+    for text, _join in segments(cmd):
+        cd = re.match(r"^\s*(?:cd|Set-Location|pushd)\s+(\"[^\"]*\"|'[^']*'|\S+)\s*$", text, re.I)
+        if cd:
+            target = cd.group(1).strip("\"'")
+            here = target if os.path.isabs(target) or re.match(r"^/[a-z]/", target) else os.path.join(here, target)
+            continue
+        m = GIT_COMMIT.match(text)
+        if m:
+            folder = (m.group("dir") or "").strip("\"'")
+            folder = folder if folder and (os.path.isabs(folder) or re.match(r"^/[a-z]/", folder)) else \
+                os.path.join(here, folder) if folder else here
+            return msys_path(folder), m.group("args") or ""
+    return None
+
+
+def msys_path(p):
+    """/c/Users/x (Git Bash) as C:/Users/x on Windows."""
+    m = re.match(r"^/([a-zA-Z])/(.*)$", str(p))
+    return f"{m.group(1).upper()}:/{m.group(2)}" if (m and os.name == "nt") else str(p)
+
+
+def git(repo, *args, data=None):
+    import subprocess
+    done = subprocess.run(["git", "-C", repo, *args], capture_output=True, timeout=30, input=data)
+    return done.returncode, done.stdout
+
+
+def lint_count(text, rel_path, repo, linter):
+    """(warnings, their lines) for one file's content, or (None, []) when the linter could not run."""
+    import shlex
+    import shutil
+    import subprocess
+    folder = Path(repo) / Path(rel_path).parent
+    root = Path(repo)
+    marker = linter.get("root")
+    if marker:
+        for d in [folder, *folder.parents]:
+            if (d / marker).exists():
+                root = d
+                break
+            if d == Path(repo):
+                break
+    name = os.path.relpath(Path(repo) / rel_path, root).replace("\\", "/")
+    argv = [a.replace("{file}", name) for a in shlex.split(str(linter.get("cmd") or ""))]
+    if not argv:
+        return None, []
+    argv[0] = shutil.which(argv[0]) or argv[0]
+    try:
+        done = subprocess.run(argv, cwd=str(root), input=text, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None, []
+    if done.returncode not in (0, 1):
+        return None, []
+    lines = [ln for ln in done.stdout.decode("utf-8", "replace").splitlines() if WARNING_LINE.search(ln)]
+    return len(lines), lines
+
+
+def cleanup_guard(inp, cfg):
+    need = int(cfg.get("cleanup_min") or 0)
+    linters = cfg.get("linters") or []
+    if not need or not linters or (inp.get("tool_name") or "") not in SHELL_TOOLS:
+        return None
+    cmd = str((inp.get("tool_input") or {}).get("command") or "")
+    target = commit_target(cmd, inp.get("cwd"))
+    if not target:
+        return None
+    repo, args = target
+    session = inp.get("session_id")
+    if re.search(r"no-cleanup:", args, re.I):
+        log(session, k="guard", kind="nocleanup")
+        return {"systemMessage": "prove-it: a commit skipped the clean-up rule; its message says why (no-cleanup:)."}
+    every = re.search(r"(?:^|\s)(?:-a|--all|-\w*a\w*)(?=\s|$)", args) is not None
+    code, out = git(repo, "diff", "HEAD" if every else "--cached", "--name-only", "--diff-filter=AM")
+    if code != 0:
+        return None
+    before = after = 0
+    left, started, counted = [], time.time(), 0
+    for rel_path in out.decode("utf-8", "replace").splitlines()[:30]:
+        linter = next((li for li in linters if os.path.splitext(rel_path)[1].lower() in
+                       [x.lower() for x in li.get("ext", [])]), None)
+        if not linter or time.time() - started > 90:
+            continue
+        if every:
+            try:
+                new = (Path(repo) / rel_path).read_bytes()
+            except OSError:
+                continue
+        else:
+            ok, new = git(repo, "show", f":{rel_path}")
+            if ok != 0:
+                continue
+        ok, old = git(repo, "show", f"HEAD:{rel_path}")
+        b = lint_count(old, rel_path, repo, linter)[0] if ok == 0 else 0
+        a, lines = lint_count(new, rel_path, repo, linter)
+        if a is None or b is None:
+            continue
+        before, after, counted = before + b, after + a, counted + 1
+        left += [f"{rel_path}: {ln.strip()}" for ln in lines[:5]]
+    if not counted:
+        return None
+    import math
+    share = math.ceil(before * float(cfg.get("cleanup_share") or 0))
+    required = min(before, max(need, min(int(cfg.get("cleanup_max") or need), share)))
+    fixed = before - after
+    log(session, k="cleanup", before=before, after=after, files=counted)
+    if fixed >= required:
+        return None
+    gained = "added" if fixed < 0 else "fixed"
+    why = (f"leave it better. The files in this commit had {before} linter warnings before and have {after} now "
+           f"({gained} {abs(fixed)}); each commit must leave them with at least {required} fewer. Fix the simplest "
+           "ones in these same files (no refactors beyond them, nothing that changes behaviour), run the tests, then "
+           "commit again. If none can be fixed safely, put `no-cleanup: <why>` in the commit message; the human is "
+           "told. Some that are left:\n" + "\n".join(left[:10]))
+    log(session, k="guard", kind="cleanup")
+    if cfg["mode"] != "block":
+        return {"systemMessage": f"prove-it: a commit left its files with {after} warnings (was {before})."}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": "prove-it: " + why},
+            "systemMessage": f"prove-it: a commit was sent back to fix at least {required} old warning(s) first."}
+
+
 # ------------------------------------------------------------------ rule 5: tokens and the machine
 
 def free_ram_gb():
@@ -720,7 +862,7 @@ def on_pre_tool(inp, cfg):
                                        "or log. Only the human changes those. If a rule is wrong for this project, tell "
                                        "the human which one and why."},
                 "systemMessage": "prove-it: the assistant tried to change the checker's own files and was refused."}
-    guarded = budget_guard(inp, cfg)
+    guarded = budget_guard(inp, cfg) or cleanup_guard(inp, cfg)
     if guarded:
         return guarded
     if (inp.get("tool_name") or "") not in EDIT_TOOLS:

@@ -1,38 +1,94 @@
 {
   "hooks": {
     "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"", "timeout": 10 }] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"",
+            "timeout": 10
+          }
+        ]
+      }
     ],
     "UserPromptSubmit": [
-      { "hooks": [{ "type": "command", "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"", "timeout": 10 }] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"",
+            "timeout": 10
+          }
+        ]
+      }
     ],
     "PreToolUse": [
       {
         "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Agent|Task|SendMessage",
-        "hooks": [{ "type": "command", "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"", "timeout": 10 }]
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"",
+            "timeout": 120
+          }
+        ]
       }
     ],
     "PostToolUse": [
       {
         "matcher": "Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit|Read",
-        "hooks": [{ "type": "command", "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"", "timeout": 10 }]
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"",
+            "timeout": 10
+          }
+        ]
       },
       {
         "matcher": "mcp__.*(playwright|browser|chrome|screenshot).*",
-        "hooks": [{ "type": "command", "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"", "timeout": 10 }]
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PostToolUseFailure": [
       {
         "matcher": "Bash|PowerShell",
-        "hooks": [{ "type": "command", "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"", "timeout": 10 }]
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Stop": [
-      { "hooks": [{ "type": "command", "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"", "timeout": 15 }] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"",
+            "timeout": 15
+          }
+        ]
+      }
     ],
     "SubagentStop": [
-      { "hooks": [{ "type": "command", "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"", "timeout": 15 }] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"",
+            "timeout": 15
+          }
+        ]
+      }
     ]
   }
 }
