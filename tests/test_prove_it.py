@@ -722,6 +722,17 @@ class TestLeaveItBetter(Kit):
         self.stage("messy.py", messy.replace("  # TODO", "", 3))
         self.assertIsNone(self.may_commit())
 
+    def test_a_linter_can_say_which_output_lines_count(self):
+        cfg = json.loads((self.project / ".prove-it.json").read_text(encoding="utf-8"))
+        cfg["linters"][0]["count"] = r"todo left"
+        cfg["linters"][0]["cmd"] += " --stylish"
+        lint = (self.tmp / "lint.py").read_text(encoding="utf-8").replace(
+            'print(f"{name}:{i}:1: todo left")', 'print(f"   {i}  todo left")')
+        (self.tmp / "lint.py").write_text(lint, encoding="utf-8")
+        (self.project / ".prove-it.json").write_text(json.dumps(cfg), encoding="utf-8")
+        self.stage("calc.py", "a = 1  # TODO\nb = 2  # TODO\nc = 4\n")
+        self.assertIn("had 2 linter warnings", self.may_commit()["hookSpecificOutput"]["permissionDecisionReason"])
+
     def test_it_is_off_by_default(self):
         (self.project / ".prove-it.json").write_text("{}", encoding="utf-8")
         self.stage("calc.py", "a = 1  # TODO\nb = 2  # TODO\nc = 4\n")

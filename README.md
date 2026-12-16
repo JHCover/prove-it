@@ -55,7 +55,9 @@ exited.
    ```
 
    The file's content goes to the linter on stdin; every output line holding `:line:col` counts as one warning.
-   `root` is a file that marks the folder the linter runs from. Write paths in `cmd` with forward slashes.
+   `root` is a file that marks the folder the linter runs from. Write paths in `cmd` with forward slashes. If the
+   linter prints another format (ESLint 9's default, for one), set `"count"` to a pattern for the lines that count,
+   for example `"^\\s+\\d+:\\d+\\s+(?:error|warning)\\b"` to count errors and warnings.
 
 You see a one-line notice at the end of each turn that changed code:
 
@@ -141,7 +143,7 @@ Put a `.prove-it.json` in the project root. Every key is optional.
 
 ## Checking the kit itself
 
-    python -m unittest discover -s tests     103 tests: each feeds the hooks what Claude Code would send
+    python -m unittest discover -s tests     104 tests: each feeds the hooks what Claude Code would send
     python tools/mutate.py                   breaks each rule in turn; every break must turn a test red
 
 Tried live on 2026-11-25 with real Claude Code sessions (see `DESIGN.md`), and compared with plain Claude Code

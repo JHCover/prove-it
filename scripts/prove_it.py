@@ -517,7 +517,8 @@ def lint_count(text, rel_path, repo, linter):
         return None, []
     if done.returncode not in (0, 1):
         return None, []
-    lines = [ln for ln in done.stdout.decode("utf-8", "replace").splitlines() if WARNING_LINE.search(ln)]
+    pattern = re.compile(linter["count"]) if linter.get("count") else WARNING_LINE
+    lines = [ln for ln in done.stdout.decode("utf-8", "replace").splitlines() if pattern.search(ln)]
     return len(lines), lines
 
 
