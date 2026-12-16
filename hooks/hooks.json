@@ -8,7 +8,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Agent|Task|SendMessage",
         "hooks": [{ "type": "command", "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"", "timeout": 10 }]
       }
     ],
@@ -29,6 +29,9 @@
       }
     ],
     "Stop": [
+      { "hooks": [{ "type": "command", "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"", "timeout": 15 }] }
+    ],
+    "SubagentStop": [
       { "hooks": [{ "type": "command", "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"", "timeout": 15 }] }
     ]
   }

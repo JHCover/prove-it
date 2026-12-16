@@ -6,7 +6,7 @@ the patch-on-patch spiral when a fix keeps failing. By Jared Cover, [Coding Cove
 It decides from facts the assistant cannot write itself: which files it edited, which commands ran, and how they
 exited.
 
-## The four rules
+## The five rules
 
 1. **No silent unverified change.** If the assistant changed code this turn, it must run the tests or the changed
    code after its last edit. Otherwise it cannot end its turn. An edit after a run cancels that run.
@@ -19,6 +19,21 @@ exited.
 4. **Keep going.** If the assistant ends its turn with a list of next steps and asks you nothing, it is sent back
    to do them. If a step needs you (a decision, a login, money, an approval), it asks you that instead. A list of
    steps already done is a report and is left alone. Interactive sessions only; `claude -p` runs are left alone.
+5. **Spend tokens on work, not on waiting.** Every reply re-reads the whole conversation, so waiting, rerunning
+   and reopening big conversations cost as much as real work. Each guard below has a setting and can be switched
+   off:
+   - The same check run a third time with no code change in between is refused. Reading its output in between
+     does not reset the count.
+   - Running the same look-only command (a log tail, a status check) a fourth time in a row is refused.
+   - `python <kit>/scripts/prove_it.py run -- <command>` runs a slow check in one call and stops it if it prints
+     nothing for 10 minutes, so a hang is still caught without anyone checking on it.
+   - With `test_lock` on, checks must go through that command and take turns, one at a time across every session
+     on the machine, so parallel agents do not slow each other's tests into timeouts.
+   - With `min_free_ram_gb` set, a new subagent is held while free memory is below it.
+   - A follow-up sent to a finished subagent whose conversation passed 100k tokens is refused, so a fresh, small
+     agent is started for it.
+   - You are told when the main conversation passes 150k tokens, with a reminder to `/compact` or `/clear`.
+   - Each subagent's model calls and tokens are logged, so `report` shows where the tokens went.
 
 You see a one-line notice at the end of each turn that changed code:
 
@@ -64,7 +79,14 @@ Put a `.prove-it.json` in the project root. Every key is optional.
   "carry_on": "interactive",
   "carry_on_max": 2,
   "verify": ["\\bmake smoke\\b", "\\bscripts/check\\.ps1\\b"],
-  "exempt": ["docs/", "fixtures/"]
+  "exempt": ["docs/", "fixtures/"],
+  "rerun_max": 2,
+  "poll_max": 3,
+  "hang_minutes": 10,
+  "test_lock": false,
+  "min_free_ram_gb": 0,
+  "reopen_max_tokens": 100000,
+  "long_context_tokens": 150000
 }
 ```
 
@@ -72,6 +94,13 @@ Put a `.prove-it.json` in the project root. Every key is optional.
 - `carry_on`: when rule 4 applies: `interactive` (the default), `always` (headless runs too) or `off`. The
   environment variable `PROVE_IT_CARRY_ON` overrides it for one run.
 - `verify`: extra patterns for commands that are this project's real checks.
+- Rule 5: `rerun_max` and `poll_max` are how many repeats are allowed; `hang_minutes` is how long a command run
+  through `prove_it.py run` may stay quiet; `test_lock` makes checks take turns; `min_free_ram_gb` holds new
+  subagents below that much free memory; `reopen_max_tokens` and `long_context_tokens` are conversation sizes.
+  `0` (or `false`) switches a guard off. `test_lock` and `min_free_ram_gb` are off by default because the right
+  values depend on your machine.
+- To keep long command output out of the conversation, Claude Code has its own setting: `"bashOutputMaxChars"` in
+  your `settings.json` (for example `8000`). Longer output is saved to a file and Claude gets a preview.
 - The assistant cannot edit this file, the kit's scripts or its log. That is deliberate.
 
 ## What it does not do yet
@@ -85,7 +114,7 @@ Put a `.prove-it.json` in the project root. Every key is optional.
 
 ## Checking the kit itself
 
-    python -m unittest discover -s tests     65 tests: each feeds the hooks what Claude Code would send
+    python -m unittest discover -s tests     82 tests: each feeds the hooks what Claude Code would send
     python tools/mutate.py                   breaks each rule in turn; every break must turn a test red
 
 Tried live on 2026-11-25 with real Claude Code sessions (see `DESIGN.md`), and compared with plain Claude Code

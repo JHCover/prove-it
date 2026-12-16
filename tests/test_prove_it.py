@@ -447,5 +447,152 @@ class TestItNeverBreaksTheSession(Kit):
         self.assertIn("sent back to finish listed steps: 1", done.stdout.decode())
 
 
+def transcript(path, sizes):
+    """A fake transcript: one assistant message per size, each with that many tokens read."""
+    with open(path, "w", encoding="utf-8") as f:
+        for i, size in enumerate(sizes):
+            f.write(json.dumps({"type": "assistant", "message": {"id": f"m{i}", "usage": {
+                "input_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": size - 10,
+                "output_tokens": 50}}}) + "\n")
+    return str(path)
+
+
+class TestTokenGuards(Kit):
+    def may_run(self, cmd, agent=None):
+        extra = {"agent_id": agent} if agent else {}
+        return self.send("PreToolUse", tool_name="Bash", tool_input={"command": cmd}, **extra)
+
+    def config(self, **values):
+        (self.project / ".prove-it.json").write_text(json.dumps(values), encoding="utf-8")
+
+    def test_a_third_run_of_the_same_check_with_no_change_is_refused(self):
+        self.prompt(); self.edit()
+        self.fails(); self.fails()
+        answer = self.may_run("python -m pytest -q")
+        self.assertTrue(self.denied(answer))
+        self.assertIn("no code change", answer["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_a_code_change_lets_the_check_run_again(self):
+        self.prompt(); self.edit(); self.fails(); self.fails(); self.edit()
+        self.assertIsNone(self.may_run("python -m pytest -q"))
+
+    def test_reading_the_output_between_runs_does_not_reset_the_count(self):
+        self.prompt(); self.edit(); self.fails()
+        self.passes(cmd="cat out.log", out="x"); self.fails()
+        self.assertTrue(self.denied(self.may_run("python -m pytest -q")))
+
+    def test_another_agent_runs_do_not_count_against_this_one(self):
+        self.prompt(); self.edit(); self.fails(); self.fails()
+        self.assertIsNone(self.may_run("python -m pytest -q", agent="worker-2"))
+
+    def test_checking_on_the_same_thing_again_and_again_is_refused(self):
+        self.prompt()
+        for _ in range(3):
+            self.passes(cmd="tail -5 build.log", out="still running")
+        answer = self.may_run("tail -5 build.log")
+        self.assertTrue(self.denied(answer))
+        self.assertIn("one call", answer["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_the_repeat_guards_switch_off(self):
+        self.config(rerun_max=0, poll_max=0)
+        self.prompt(); self.edit(); self.fails(); self.fails(); self.fails()
+        self.assertIsNone(self.may_run("python -m pytest -q"))
+
+    def test_with_the_lock_on_a_bare_check_is_sent_to_the_wrapper(self):
+        self.config(test_lock=True)
+        answer = self.may_run("python -m pytest -q")
+        self.assertTrue(self.denied(answer))
+        self.assertIn("prove_it.py\" run -- python -m pytest -q", answer["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(self.may_run(f'python "{SCRIPT}" run -- python -m pytest -q'))
+
+    def test_a_new_agent_is_held_when_memory_is_low(self):
+        self.config(min_free_ram_gb=100000)
+        answer = self.send("PreToolUse", tool_name="Agent", tool_input={"prompt": "build it"})
+        self.assertTrue(self.denied(answer))
+        self.assertIn("GB of memory is free", answer["hookSpecificOutput"]["permissionDecisionReason"])
+        self.config(min_free_ram_gb=0)
+        self.assertIsNone(self.send("PreToolUse", tool_name="Agent", tool_input={"prompt": "build it"}))
+
+    def test_a_big_finished_agent_is_not_reopened(self):
+        big = transcript(self.tmp / "big.jsonl", [40000, 120000, 180000])
+        small = transcript(self.tmp / "small.jsonl", [20000, 30000])
+        self.send("SubagentStop", agent_id="a-big", agent_type="general-purpose", agent_transcript_path=big,
+                  stop_hook_active=False)
+        self.send("SubagentStop", agent_id="a-small", agent_type="general-purpose", agent_transcript_path=small,
+                  stop_hook_active=False)
+        answer = self.send("PreToolUse", tool_name="SendMessage", tool_input={"to": "a-big", "message": "one more"})
+        self.assertTrue(self.denied(answer))
+        self.assertIn("180k tokens", answer["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(self.send("PreToolUse", tool_name="SendMessage", tool_input={"to": "a-small", "message": "x"}))
+        self.assertIsNone(self.send("PreToolUse", tool_name="SendMessage", tool_input={"to": "someone-else", "message": "x"}))
+
+    def test_the_human_is_told_once_when_the_conversation_grows_long(self):
+        path = self.tmp / "main.jsonl"
+        transcript(path, [50000, 160000])
+        self.prompt()
+        first = self.send("Stop", stop_hook_active=False, last_assistant_message="Here you go.", transcript_path=str(path))
+        self.assertIn("/compact", first["systemMessage"])
+        again = self.send("Stop", stop_hook_active=False, last_assistant_message="Here you go.", transcript_path=str(path))
+        self.assertIsNone(again)
+        transcript(path, [50000, 160000, 240000])
+        later = self.send("Stop", stop_hook_active=False, last_assistant_message="Here you go.", transcript_path=str(path))
+        self.assertIn("240k", later["systemMessage"])
+
+    def test_the_report_shows_where_the_tokens_went(self):
+        t = transcript(self.tmp / "w.jsonl", [40000, 120000, 180000])
+        self.send("SubagentStop", agent_id="a-big", agent_type="layout", agent_transcript_path=t, stop_hook_active=False)
+        self.prompt(); self.edit(); self.fails(); self.fails(); self.may_run("python -m pytest -q")
+        done = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", "s1"], env=self.env, capture_output=True)
+        text = done.stdout.decode()
+        self.assertIn("1 repeat runs refused", text)
+        self.assertIn("layout a-big: 3 calls, ended at 180k tokens, read 340k in all", text)
+
+
+class TestTheRunWrapper(Kit):
+    def run_wrapped(self, *argv, **cfg):
+        if cfg:
+            (self.project / ".prove-it.json").write_text(json.dumps(cfg), encoding="utf-8")
+        env = dict(self.env, CLAUDE_CODE_SESSION_ID="s1")
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), "run", "--", *argv], env=env, cwd=str(self.project),
+                              capture_output=True, timeout=60)
+
+    def test_it_passes_the_exit_code_and_output_through_and_logs_the_run(self):
+        done = self.run_wrapped(sys.executable, "-c", "import sys; print('3 passed'); sys.exit(3)")
+        self.assertEqual(done.returncode, 3)
+        self.assertIn("3 passed", done.stdout.decode())
+        log = (self.tmp / "state" / "sessions" / "s1.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"exit": 3', log)
+        self.assertIn('"via": "run"', log)
+
+    def test_a_passing_wrapped_check_proves_the_change(self):
+        (self.project / "calc.py").write_text("print('calc ok')\n", encoding="utf-8")
+        self.prompt(); self.edit("calc.py")
+        self.assertEqual(self.run_wrapped("python", "calc.py").returncode, 0)
+        self.send("PostToolUse", tool_name="Bash", tool_input={"command": f'python "{SCRIPT}" run -- python calc.py'},
+                  tool_response={"stdout": "calc ok"})
+        self.assertFalse(self.blocked(self.stop()))
+
+    def test_a_command_that_goes_quiet_is_stopped_as_hung(self):
+        start = __import__("time").time()
+        done = self.run_wrapped(sys.executable, "-c", "import time; print('started', flush=True); time.sleep(60)",
+                                hang_minutes=0.05)
+        self.assertEqual(done.returncode, 124)
+        self.assertLess(__import__("time").time() - start, 30)
+        self.assertIn("stopped as hung", done.stdout.decode())
+
+    def test_with_the_lock_on_checks_take_turns(self):
+        (self.project / ".prove-it.json").write_text('{"test_lock": true}', encoding="utf-8")
+        env = dict(self.env, CLAUDE_CODE_SESSION_ID="s1")
+        first = subprocess.Popen([sys.executable, "-I", str(SCRIPT), "run", "--", sys.executable, "-c",
+                                  "import time; print('one', flush=True); time.sleep(4)"], env=env, cwd=str(self.project),
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertIn(b"one", first.stdout.readline())
+        done = self.run_wrapped(sys.executable, "-c", "print('two')")
+        first.wait(timeout=30)
+        first.stdout.close()
+        self.assertIn("waiting for its turn", done.stdout.decode())
+        self.assertEqual(done.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
