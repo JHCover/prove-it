@@ -27,8 +27,8 @@ exited.
    - Running the same look-only command (a log tail, a status check) a fourth time in a row is refused.
    - `python <kit>/scripts/prove_it.py run -- <command>` runs a slow check in one call and stops it if it prints
      nothing for 10 minutes, so a hang is still caught without anyone checking on it.
-   - With `test_lock` on, checks must go through that command and take turns, one at a time across every session
-     on the machine, so parallel agents do not slow each other's tests into timeouts.
+   - With `test_lock` on, checks must go through that command and take turns across every session on the machine:
+     `true` runs one at a time, a number such as `3` runs up to that many at once, so parallel agents do not slow each other's tests into timeouts.
    - With `min_free_ram_gb` set, a new subagent is held while free memory is below it.
    - A follow-up sent to a finished subagent whose conversation passed 100k tokens is refused, so a fresh, small
      agent is started for it.
@@ -120,7 +120,7 @@ Put a `.prove-it.json` in the project root. Every key is optional.
   environment variable `PROVE_IT_CARRY_ON` overrides it for one run.
 - `verify`: extra patterns for commands that are this project's real checks.
 - Rule 5: `rerun_max` and `poll_max` are how many repeats are allowed; `hang_minutes` is how long a command run
-  through `prove_it.py run` may stay quiet; `test_lock` makes checks take turns; `min_free_ram_gb` holds new
+  through `prove_it.py run` may stay quiet; `test_lock` makes checks take turns (`true` = one at a time, a number = up to that many at once); `min_free_ram_gb` holds new
   subagents below that much free memory; `reopen_max_tokens` and `long_context_tokens` are conversation sizes.
   `0` (or `false`) switches a guard off. `test_lock` and `min_free_ram_gb` are off by default because the right
   values depend on your machine.
@@ -143,7 +143,7 @@ Put a `.prove-it.json` in the project root. Every key is optional.
 
 ## Checking the kit itself
 
-    python -m unittest discover -s tests     104 tests: each feeds the hooks what Claude Code would send
+    python -m unittest discover -s tests     105 tests: each feeds the hooks what Claude Code would send
     python tools/mutate.py                   breaks each rule in turn; every break must turn a test red
 
 Tried live on 2026-11-25 with real Claude Code sessions (see `DESIGN.md`), and compared with plain Claude Code

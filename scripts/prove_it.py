@@ -65,7 +65,7 @@ DEFAULTS = {
     "rerun_max": 2,           # runs of the same check with no code change in between before the next is refused
     "poll_max": 3,            # repeats of the same look-only command before the next is refused
     "hang_minutes": 10,       # `prove_it.py run` stops a command that prints nothing for this long
-    "test_lock": False,       # checks must go through `prove_it.py run` and take turns across sessions
+    "test_lock": False,       # checks go through `prove_it.py run` and take turns: true = one at a time, N = up to N at once
     "min_free_ram_gb": 0,     # refuse a new subagent while free memory is below this
     "reopen_max_tokens": 100000,    # refuse a follow-up to a finished subagent larger than this
     "long_context_tokens": 150000,  # tell the human when this conversation passes this size
@@ -748,6 +748,16 @@ def long_context(inp, cfg, session):
             "At a good stopping point, type /compact to shrink it, or /clear to start fresh on the next task.")
 
 
+def lock_slots(value):
+    """test_lock: false/0 = off, true = one check at a time, a number N = up to N checks at once."""
+    if value is True:
+        return 1
+    try:
+        return max(int(value), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def run_command(argv):
     """`prove_it.py run [--] <command> [args]`: run a check once, stop it if it hangs, take turns if test_lock is on,
     and log its result to the session like any other run. Its exit code is the command's."""
@@ -763,22 +773,28 @@ def run_command(argv):
     cfg = config(project)
     quiet = float(cfg["hang_minutes"] or 0) * 60
     lock = None
-    if cfg["test_lock"]:
-        lock = open(state_dir().parent / "check.lock", "a+b")
+    slots = lock_slots(cfg["test_lock"])
+    if slots:
         told = False
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError:
+        while lock is None:
+            for n in range(slots):
+                f = open(state_dir().parent / ("check.lock" if n == 0 else f"check.lock.{n}"), "a+b")
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        f.seek(0)
+                        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock = f
+                    break
+                except OSError:
+                    f.close()
+            if lock is None:
                 if not told:
-                    print("prove-it: another check is running on this machine; waiting for its turn.", flush=True)
+                    busy = "another check is" if slots == 1 else f"{slots} checks are"
+                    print(f"prove-it: {busy} running on this machine; waiting for a turn.", flush=True)
                     told = True
                 time.sleep(2)
     exe = shutil.which(argv[0]) or argv[0]

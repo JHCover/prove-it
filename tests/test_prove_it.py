@@ -781,8 +781,26 @@ class TestTheRunWrapper(Kit):
         done = self.run_wrapped(sys.executable, "-c", "print('two')")
         first.wait(timeout=30)
         first.stdout.close()
-        self.assertIn("waiting for its turn", done.stdout.decode())
+        self.assertIn("waiting for a turn", done.stdout.decode())
         self.assertEqual(done.returncode, 0)
+
+    def test_a_number_lets_that_many_checks_run_at_once(self):
+        (self.project / ".prove-it.json").write_text('{"test_lock": 2}', encoding="utf-8")
+        env = dict(self.env, CLAUDE_CODE_SESSION_ID="s1")
+        first = subprocess.Popen([sys.executable, "-I", str(SCRIPT), "run", "--", sys.executable, "-c",
+                                  "import time; print('one', flush=True); time.sleep(6)"], env=env, cwd=str(self.project),
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertIn(b"one", first.stdout.readline())
+        second = subprocess.Popen([sys.executable, "-I", str(SCRIPT), "run", "--", sys.executable, "-c",
+                                   "import time; print('two', flush=True); time.sleep(6)"], env=env, cwd=str(self.project),
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(second.stdout.readline().strip(), b"two")     # the second slot: no wait
+        third = self.run_wrapped(sys.executable, "-c", "print('three')")
+        for p in (first, second):
+            p.wait(timeout=30)
+            p.stdout.close()
+        self.assertIn("2 checks are running", third.stdout.decode())   # both slots taken: it waits
+        self.assertEqual(third.returncode, 0)
 
 
 if __name__ == "__main__":
