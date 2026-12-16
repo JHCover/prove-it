@@ -580,6 +580,69 @@ class TestTokenGuards(Kit):
         self.assertIn("layout a-big: 3 calls, ended at 180k tokens, read 340k in all", text)
 
 
+class TestCompareFirst(Kit):
+    def setUp(self):
+        super().setUp()
+        (self.project / ".prove-it.json").write_text('{"compare_first": "docs/DECISIONS.md"}', encoding="utf-8")
+        (self.project / "docs").mkdir()
+        (self.project / "docs" / "DECISIONS.md").write_text("- totals are in cents\n", encoding="utf-8")
+
+    def read_record(self):
+        self.send("PostToolUse", tool_name="Read", tool_input={"file_path": str(self.project / "docs" / "DECISIONS.md")},
+                  tool_response={})
+
+    def edit_record(self):
+        self.send("PostToolUse", tool_name="Edit", tool_input={"file_path": str(self.project / "docs" / "DECISIONS.md")},
+                  tool_response={})
+
+    def test_every_prompt_carries_the_order_to_compare(self):
+        answer = self.prompt()
+        self.assertIn("compare this request with it", answer["hookSpecificOutput"]["additionalContext"])
+
+    def test_code_cannot_change_before_the_record_is_read(self):
+        self.prompt()
+        answer = self.may_edit()
+        self.assertTrue(self.denied(answer))
+        self.assertIn("Read docs/DECISIONS.md", answer["hookSpecificOutput"]["permissionDecisionReason"])
+        self.read_record()
+        self.assertIsNone(self.may_edit())
+
+    def test_reading_it_last_turn_does_not_count_for_this_one(self):
+        self.prompt(); self.read_record(); self.prompt()
+        self.assertTrue(self.denied(self.may_edit()))
+
+    def test_a_missing_record_is_asked_to_be_created(self):
+        (self.project / "docs" / "DECISIONS.md").unlink()
+        self.prompt()
+        self.assertIn("does not exist yet", self.may_edit()["hookSpecificOutput"]["permissionDecisionReason"])
+        self.edit_record()
+        self.assertIsNone(self.may_edit())
+
+    def test_a_change_without_a_recorded_decision_is_sent_back_once(self):
+        self.prompt(); self.read_record(); self.edit(); self.passes()
+        first = self.stop()
+        self.assertTrue(self.blocked(first))
+        self.assertIn("did not update docs/DECISIONS.md", first["reason"])
+        second = self.stop()
+        self.assertFalse(self.blocked(second))
+        self.assertIn("was not updated", second["systemMessage"])
+
+    def test_recording_the_decision_or_saying_there_was_none_ends_the_turn(self):
+        self.prompt(); self.read_record(); self.edit(); self.passes(); self.edit_record()
+        self.assertFalse(self.blocked(self.stop()))
+        self.prompt(); self.read_record(); self.edit(); self.passes()
+        self.assertFalse(self.blocked(self.stop("Fixed the rounding. No new decision.")))
+
+    def test_proof_is_asked_for_before_the_record(self):
+        self.prompt(); self.read_record(); self.edit()
+        self.assertIn("nothing has run it", self.stop()["reason"])
+
+    def test_it_is_off_unless_a_record_is_named(self):
+        (self.project / ".prove-it.json").write_text("{}", encoding="utf-8")
+        self.assertIsNone(self.prompt())
+        self.assertIsNone(self.may_edit())
+
+
 class TestTheRunWrapper(Kit):
     def run_wrapped(self, *argv, **cfg):
         if cfg:

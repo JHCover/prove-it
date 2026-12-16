@@ -14,7 +14,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit|Read",
         "hooks": [{ "type": "command", "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/scripts/prove_it.py\"", "timeout": 10 }]
       },
       {

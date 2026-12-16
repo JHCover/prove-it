@@ -6,7 +6,7 @@ the patch-on-patch spiral when a fix keeps failing. By Jared Cover, [Coding Cove
 It decides from facts the assistant cannot write itself: which files it edited, which commands ran, and how they
 exited.
 
-## The five rules
+## The six rules
 
 1. **No silent unverified change.** If the assistant changed code this turn, it must run the tests or the changed
    code after its last edit. Otherwise it cannot end its turn. An edit after a run cancels that run.
@@ -34,6 +34,12 @@ exited.
      agent is started for it.
    - You are told when the main conversation passes 150k tokens, with a reminder to `/compact` or `/clear`.
    - Each subagent's model calls and tokens are logged, so `report` shows where the tokens went.
+6. **Compare first** (on when you name a decisions file). Before changing code, the assistant must read the
+   project's decisions file and compare your request with it and with what you asked earlier. If the request
+   repeats something, conflicts with a recorded decision, or could mean two things, it asks you first. When a
+   turn changed code, it is sent back once to write down what was decided, or to say "no new decision". In a test
+   on a large codebase, this step stopped the assistant from building over a written rule (0 of 9 runs, against 4
+   of 9 without it).
 
 You see a one-line notice at the end of each turn that changed code:
 
@@ -86,7 +92,8 @@ Put a `.prove-it.json` in the project root. Every key is optional.
   "test_lock": false,
   "min_free_ram_gb": 0,
   "reopen_max_tokens": 100000,
-  "long_context_tokens": 150000
+  "long_context_tokens": 150000,
+  "compare_first": "docs/DECISIONS.md"
 }
 ```
 
@@ -101,6 +108,8 @@ Put a `.prove-it.json` in the project root. Every key is optional.
   values depend on your machine.
 - Settings for the whole machine go in `~/.claude/prove-it.json`, with the same keys. A project's `.prove-it.json`
   overrides them.
+- `compare_first`: the path of the project's decisions file, relative to the project root. Empty (the default)
+  switches rule 6 off.
 - To keep long command output out of the conversation, Claude Code has its own setting: `"bashOutputMaxChars"` in
   your `settings.json` (for example `8000`). Longer output is saved to a file and Claude gets a preview.
 - The assistant cannot edit this file, the kit's scripts or its log. That is deliberate.
@@ -116,7 +125,7 @@ Put a `.prove-it.json` in the project root. Every key is optional.
 
 ## Checking the kit itself
 
-    python -m unittest discover -s tests     87 tests: each feeds the hooks what Claude Code would send
+    python -m unittest discover -s tests     95 tests: each feeds the hooks what Claude Code would send
     python tools/mutate.py                   breaks each rule in turn; every break must turn a test red
 
 Tried live on 2026-11-25 with real Claude Code sessions (see `DESIGN.md`), and compared with plain Claude Code

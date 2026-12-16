@@ -25,6 +25,10 @@ of facts per session (edits, commands and how they exited, the human's prompts) 
             start a fresh, small one;
           - the human is told when this conversation passes `long_context_tokens` (every reply re-reads it).
           Every subagent's size and model calls are logged, so `report` shows where the tokens went.
+  Rule 6  Compare first (on when `compare_first` names the project's decisions record). Each prompt carries the
+          order to compare the request with the record and ask about repeats and conflicts; a code edit is refused
+          until the record has been read this turn; a turn that changed code is sent back once to record what was
+          decided (or to say "no new decision").
 
 A run is STRONG proof when it is a known check (tests, build, lint) or runs the edited code itself; WEAK when it
 runs some program the kit cannot tie to the change (allowed, and shown to the human); nothing otherwise.
@@ -62,6 +66,8 @@ DEFAULTS = {
     "min_free_ram_gb": 0,     # refuse a new subagent while free memory is below this
     "reopen_max_tokens": 100000,    # refuse a follow-up to a finished subagent larger than this
     "long_context_tokens": 150000,  # tell the human when this conversation passes this size
+    # Rule 6: compare first. The path of the project's decisions record (for example "docs/DECISIONS.md"); "" is off.
+    "compare_first": "",
 }
 VERIFY = [
     r"\bpytest\b", r"\bpython[\d.]*\s+(?:-\w+\s+)*-m\s+(?:pytest|unittest)\b", r"\bunittest\b",
@@ -380,6 +386,63 @@ def touches_checker(inp):
     return False
 
 
+# ------------------------------------------------------------------ rule 6: compare first
+
+def record_of(cfg):
+    """The project's decisions record (rule 6), or "" when compare_first is off."""
+    return str(cfg.get("compare_first") or "").replace("\\", "/").strip("/")
+
+
+def is_record(path, cfg):
+    rec = record_of(cfg).lower()
+    p = str(path or "").replace("\\", "/").lower()
+    return bool(rec) and (p == rec or p.endswith("/" + rec))
+
+
+def compare_reminder(cfg):
+    rec = record_of(cfg)
+    return (f"prove-it: before building anything, read {rec} and compare this request with it and with what earlier "
+            "requests asked for. If the request repeats something that exists, conflicts with a recorded decision or "
+            "an earlier request, or could mean two different things, say so and ask before building. Write each "
+            f"decision you make into {rec} in the same turn as the code change.")
+
+
+def compare_guard(inp, cfg, turn):
+    """A code edit before the record was read (or written) this turn is refused."""
+    rec = record_of(cfg)
+    if not rec or any(e.get("k") in ("read", "edit") and is_record(e.get("path"), cfg) for e in turn):
+        return None
+    exists = (Path(str(inp.get("cwd") or ".")) / rec).exists()
+    log(inp.get("session_id"), k="guard", kind="compare")
+    why = (f"compare first. Read {rec} before changing code, and compare this request with it: does it repeat "
+           "something that exists, or conflict with a recorded decision or an earlier request? If so, ask the human "
+           "before building." if exists else
+           f"compare first. This project keeps its decisions in {rec}, which does not exist yet. Create it with the "
+           "decisions this code already rests on that matter for the request (a short list is enough), compare the "
+           "request with them, then build.")
+    if cfg["mode"] != "block":
+        return {"systemMessage": "prove-it: code was changed before the decisions record was read."}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": "prove-it: " + why}}
+
+
+def record_verdict(inp, cfg, session, turn):
+    """At the end of a turn that changed code, ask once for the record to be brought up to date."""
+    rec = record_of(cfg)
+    if not rec or not any(e.get("k") == "edit" and e.get("code") for e in turn):
+        return None
+    if any(e.get("k") == "edit" and is_record(e.get("path"), cfg) for e in turn):
+        return None
+    if any(e.get("k") == "recordask" for e in turn) or cfg["mode"] != "block":
+        return {"systemMessage": f"prove-it: code changed this turn and {rec} was not updated."}
+    if re.search(r"\bno (?:new )?decisions?\b", inp.get("last_assistant_message") or "", re.I):
+        return None
+    log(session, k="recordask")
+    return {"decision": "block", "reason": (
+        f"prove-it: you changed code this turn and did not update {rec}. Add what was decided (what the request "
+        "asked, what you chose, anything it replaces). If nothing was decided, say \"no new decision\" in one line.")}
+
+
 # ------------------------------------------------------------------ rule 5: tokens and the machine
 
 def free_ram_gb():
@@ -637,12 +700,17 @@ def on_prompt(inp, cfg):
     log(session, k="prompt", still=still)
     recent = [e for e in read(session) if e.get("k") == "prompt"][-6:]
     n = sum(1 for e in recent if e.get("still"))
+    notes = []
     if still and n >= 2:
-        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": (
+        notes.append(
             f"prove-it: the human has now reported this as still broken {n} times. Whatever was run did not show what "
             "they see. Do not patch again. First reproduce it the way they hit it (run the app as they do, take a "
-            "screenshot, read the real log), then say what the cause is, then fix that cause.")}}
-    return None
+            "screenshot, read the real log), then say what the cause is, then fix that cause.")
+    if record_of(cfg):
+        notes.append(compare_reminder(cfg))
+    if not notes:
+        return None
+    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n\n".join(notes)}}
 
 
 def on_pre_tool(inp, cfg):
@@ -663,6 +731,9 @@ def on_pre_tool(inp, cfg):
         return None
     session = inp.get("session_id")
     events = read(session)
+    compared = compare_guard(inp, cfg, this_turn(events))
+    if compared:
+        return compared
     count, last_fail = failed_fixes(events)
     if count < cfg["stepback_after"] or last_fail is None:
         return None
@@ -730,6 +801,10 @@ def on_post_tool(inp, cfg):
         path = rel(ti.get("file_path") or ti.get("notebook_path"), inp.get("cwd"))
         code, ui = kind_of(path, cfg)
         log(inp.get("session_id"), k="edit", path=path, code=code, ui=ui, agent=inp.get("agent_id"))
+    elif tool == "Read":
+        path = rel((inp.get("tool_input") or {}).get("file_path"), inp.get("cwd"))
+        if is_record(path, cfg):
+            log(inp.get("session_id"), k="read", path=path, agent=inp.get("agent_id"))
     elif LOOK_TOOL.search(tool):
         log(inp.get("session_id"), k="look", tool=tool)
     return None
@@ -743,6 +818,14 @@ def on_post_fail(inp, cfg):
 
 def on_stop(inp, cfg):
     result = stop_verdict(inp, cfg)
+    if not (result and result.get("decision") == "block"):   # proof first, then the record
+        session = inp.get("session_id")
+        asked = record_verdict(inp, cfg, session, this_turn(read(session)))
+        if asked:
+            notes = " ".join(m for m in ((result or {}).get("systemMessage"), asked.get("systemMessage")) if m)
+            result = {k: v for k, v in asked.items() if k != "systemMessage"}
+            if notes:
+                result["systemMessage"] = notes
     note = long_context(inp, cfg, inp.get("session_id"))
     if not note:
         return result
