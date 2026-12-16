@@ -171,14 +171,19 @@ def read(session):
     return out
 
 
+def machine_config():
+    return Path(os.environ.get("PROVE_IT_MACHINE_CONFIG") or (Path.home() / ".claude" / "prove-it.json"))
+
+
 def config(project):
     cfg = dict(DEFAULTS)
-    try:
-        p = Path(project) / ".prove-it.json"
-        if p.exists():
-            cfg.update({k: v for k, v in json.loads(p.read_text(encoding="utf-8")).items() if k in DEFAULTS})
-    except (OSError, ValueError):
-        pass
+    # The machine's settings first (~/.claude/prove-it.json: memory floor, test lock), then the project's.
+    for p in (machine_config(), Path(project) / ".prove-it.json"):
+        try:
+            if p.exists():
+                cfg.update({k: v for k, v in json.loads(p.read_text(encoding="utf-8")).items() if k in DEFAULTS})
+        except (OSError, ValueError, AttributeError):
+            pass
     if os.environ.get("PROVE_IT", "").lower() in ("off", "warn", "block"):
         cfg["mode"] = os.environ["PROVE_IT"].lower()
     if os.environ.get("PROVE_IT_CARRY_ON", "").lower() in ("off", "interactive", "always"):
@@ -352,10 +357,13 @@ def touches_checker(inp):
         raw = str(ti.get("file_path") or ti.get("notebook_path") or "")
         full = raw if os.path.isabs(raw) else os.path.join(str(inp.get("cwd") or "."), raw)
         p = os.path.normpath(full).replace("\\", "/").lower()
-        return p.endswith("/.prove-it.json") or any(p == o or p.startswith(o + "/") for o in own_places())
+        machine = str(machine_config()).replace("\\", "/").lower()
+        return (p.endswith("/.prove-it.json") or p == machine
+                or any(p == o or p.startswith(o + "/") for o in own_places()))
     if tool in SHELL_TOOLS:
         cmd = str(ti.get("command") or "").replace("\\", "/").lower()
-        return bool(WRITES.search(cmd)) and (".prove-it.json" in cmd or any(o in cmd for o in own_places()))
+        return bool(WRITES.search(cmd)) and (".prove-it.json" in cmd or "/prove-it.json" in cmd
+                                             or any(o in cmd for o in own_places()))
     return False
 
 

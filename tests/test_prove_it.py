@@ -20,7 +20,8 @@ class Kit(unittest.TestCase):
         self.project = self.tmp / "project"
         self.project.mkdir()
         self.env = dict(os.environ, PROVE_IT_STATE_DIR=str(self.tmp / "state"), CLAUDE_PROJECT_DIR=str(self.project),
-                        PROVE_IT_CAUSE_DIR=str(self.tmp / "causes"))
+                        PROVE_IT_CAUSE_DIR=str(self.tmp / "causes"),
+                        PROVE_IT_MACHINE_CONFIG=str(self.tmp / "machine" / "prove-it.json"))
         self.env.pop("PROVE_IT", None)
         self.env.pop("CLAUDE_PLUGIN_ROOT", None)
         self.env["CLAUDE_CODE_ENTRYPOINT"] = "cli"   # an interactive session unless a test says otherwise
@@ -512,6 +513,18 @@ class TestTokenGuards(Kit):
         self.assertIn("GB of memory is free", answer["hookSpecificOutput"]["permissionDecisionReason"])
         self.config(min_free_ram_gb=0)
         self.assertIsNone(self.send("PreToolUse", tool_name="Agent", tool_input={"prompt": "build it"}))
+
+    def test_machine_settings_apply_everywhere_and_a_project_can_override_them(self):
+        machine = self.tmp / "machine" / "prove-it.json"
+        machine.parent.mkdir()
+        machine.write_text('{"min_free_ram_gb": 100000}', encoding="utf-8")
+        self.assertTrue(self.denied(self.send("PreToolUse", tool_name="Agent", tool_input={"prompt": "x"})))
+        self.config(min_free_ram_gb=0)
+        self.assertIsNone(self.send("PreToolUse", tool_name="Agent", tool_input={"prompt": "x"}))
+
+    def test_the_assistant_cannot_change_the_machine_settings(self):
+        machine = self.tmp / "machine" / "prove-it.json"
+        self.assertTrue(self.denied(self.send("PreToolUse", tool_name="Write", tool_input={"file_path": str(machine)})))
 
     def test_a_big_finished_agent_is_not_reopened(self):
         big = transcript(self.tmp / "big.jsonl", [40000, 120000, 180000])

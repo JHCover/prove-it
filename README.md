@@ -99,6 +99,8 @@ Put a `.prove-it.json` in the project root. Every key is optional.
   subagents below that much free memory; `reopen_max_tokens` and `long_context_tokens` are conversation sizes.
   `0` (or `false`) switches a guard off. `test_lock` and `min_free_ram_gb` are off by default because the right
   values depend on your machine.
+- Settings for the whole machine go in `~/.claude/prove-it.json`, with the same keys. A project's `.prove-it.json`
+  overrides them.
 - To keep long command output out of the conversation, Claude Code has its own setting: `"bashOutputMaxChars"` in
   your `settings.json` (for example `8000`). Longer output is saved to a file and Claude gets a preview.
 - The assistant cannot edit this file, the kit's scripts or its log. That is deliberate.
@@ -114,7 +116,7 @@ Put a `.prove-it.json` in the project root. Every key is optional.
 
 ## Checking the kit itself
 
-    python -m unittest discover -s tests     82 tests: each feeds the hooks what Claude Code would send
+    python -m unittest discover -s tests     84 tests: each feeds the hooks what Claude Code would send
     python tools/mutate.py                   breaks each rule in turn; every break must turn a test red
 
 Tried live on 2026-11-25 with real Claude Code sessions (see `DESIGN.md`), and compared with plain Claude Code
