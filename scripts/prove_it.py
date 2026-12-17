@@ -171,8 +171,22 @@ RULES = (
 
 # ------------------------------------------------------------------ the fact log
 
+def plugin_data_dir(script=__file__):
+    """The plugin's data folder, worked out from where this script is installed. Hooks get it as CLAUDE_PLUGIN_DATA,
+    but `prove_it.py run`, started by the assistant from a shell, does not: without this it logged its runs to another
+    folder, where the hooks never saw them. Installed path: <claude>/plugins/cache/<marketplace>/<plugin>/<version>/
+    scripts/prove_it.py; data folder: <claude>/plugins/data/<plugin>-<marketplace>."""
+    parts = Path(script).resolve().parts
+    for i in range(len(parts) - 4):
+        if parts[i].lower() == "plugins" and parts[i + 1].lower() == "cache":
+            data = Path(*parts[:i + 1]) / "data" / f"{parts[i + 3]}-{parts[i + 2]}"
+            return str(data) if data.is_dir() else None
+    return None
+
+
 def state_dir():
-    base = os.environ.get("PROVE_IT_STATE_DIR") or os.environ.get("CLAUDE_PLUGIN_DATA") or str(Path.home() / ".claude" / "prove-it")
+    base = (os.environ.get("PROVE_IT_STATE_DIR") or os.environ.get("CLAUDE_PLUGIN_DATA") or plugin_data_dir()
+            or str(Path.home() / ".claude" / "prove-it"))
     d = Path(base) / "sessions"
     d.mkdir(parents=True, exist_ok=True)
     return d
@@ -853,9 +867,19 @@ def on_session_start(inp, cfg):
                                    "additionalContext": RULES.replace("{script}", SELF)}}
 
 
+# Text the harness puts in a prompt that the human did not write: background-task results, messages from other
+# sessions, reminders, command output. "Still broken" inside them is not the human reporting a bug.
+MACHINE_BLOCK = re.compile(r"<(task-notification|cross-session-message|system-reminder|local-command-stdout|"
+                           r"local-command-stderr|bash-stdout|bash-stderr)\b[^>]*>.*?(?:</\1>|\Z)", re.I | re.S)
+
+
+def human_words(prompt):
+    return MACHINE_BLOCK.sub(" ", prompt or "")
+
+
 def on_prompt(inp, cfg):
     session = inp.get("session_id")
-    still = bool(STILL_BROKEN.search(inp.get("prompt") or ""))
+    still = bool(STILL_BROKEN.search(human_words(inp.get("prompt"))))
     log(session, k="prompt", still=still)
     recent = [e for e in read(session) if e.get("k") == "prompt"][-6:]
     n = sum(1 for e in recent if e.get("still"))

@@ -319,6 +319,20 @@ class TestFailedFixesAreCounted(Kit):
         answer = self.prompt("same issue, the card still jumps")
         self.assertIn("still broken 2 times", answer["hookSpecificOutput"]["additionalContext"])
 
+    def test_a_background_task_report_is_not_the_human_saying_still_broken(self):
+        report = ("<task-notification>\n<status>completed</status>\n<result>Gebler says it still didn't work; "
+                  "same issue as before, still failing.</result>\n</task-notification>")
+        for _ in range(3):
+            self.assertIsNone(self.prompt(report))
+        message = '<cross-session-message from="x">the fix did not work, still broken</cross-session-message>'
+        self.assertIsNone(self.prompt(message))
+
+    def test_the_human_still_counts_when_a_notice_rides_along(self):
+        notice = "<system-reminder>a task said it is still broken</system-reminder>"
+        self.assertIsNone(self.prompt("it's still not fixed " + notice))
+        answer = self.prompt(notice + " same issue, the card still jumps")
+        self.assertIn("still broken 2 times", answer["hookSpecificOutput"]["additionalContext"])
+
 
 class TestTheCheckerProtectsItself(Kit):
     def test_the_assistant_cannot_edit_the_projects_settings_for_the_checker(self):
@@ -762,6 +776,22 @@ class TestTheRunWrapper(Kit):
         self.send("PostToolUse", tool_name="Bash", tool_input={"command": f'python "{SCRIPT}" run -- python calc.py'},
                   tool_response={"stdout": "calc ok"})
         self.assertFalse(self.blocked(self.stop()))
+
+    def test_an_installed_wrapper_logs_where_the_hooks_read(self):
+        # Installed as a plugin, hooks get CLAUDE_PLUGIN_DATA but a `run` started from the shell does not. Its run
+        # must still land in the plugin's data folder, or the hooks never see it and every wrapped check is ignored.
+        claude = self.tmp / "claude"
+        scripts = claude / "plugins" / "cache" / "market" / "kit" / "1.0.0" / "scripts"
+        scripts.mkdir(parents=True)
+        shutil.copy(SCRIPT, scripts / "prove_it.py")
+        data = claude / "plugins" / "data" / "kit-market"
+        data.mkdir(parents=True)
+        env = {k: v for k, v in self.env.items() if k not in ("PROVE_IT_STATE_DIR", "CLAUDE_PLUGIN_DATA")}
+        env["CLAUDE_CODE_SESSION_ID"] = "s7"
+        done = subprocess.run([sys.executable, "-I", str(scripts / "prove_it.py"), "run", "--", sys.executable, "-c",
+                               "print('1 passed')"], env=env, cwd=str(self.project), capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0)
+        self.assertIn('"via": "run"', (data / "sessions" / "s7.jsonl").read_text(encoding="utf-8"))
 
     def test_a_command_that_goes_quiet_is_stopped_as_hung(self):
         start = __import__("time").time()
